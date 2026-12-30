@@ -26,21 +26,31 @@ training aids: `use_te` (Transformer Engine), `plus` (the Transolver++ Gumbel
 slicing), `structured_shape` (Conv2d/Conv3d slicing on grids), `attention_type`
 `"GALE_FA"` / `"GALE_FPP"` (FLARE), `concrete_dropout`, activation checkpointing,
 the domain-parallel `ShardTensor` paths, `time_input` (not implemented by the
-reference either), and the `return_embedding_states` / `return_point_features`
-flags (call `model.context_builder` for the context).
+reference either), the `return_embedding_states` / `return_point_features`
+flags and `forward_with_geometry_features` (call `model.context_builder` for the
+context), and the activations other than GELU, ReLU and SiLU.
 
-The ball query follows the reference's torch backend, a brute-force search for
-the `max_points` nearest points within the radius, nearest first and zero-padded.
-Its Warp backend, the default where Warp is installed, may keep other points of
-a ball that holds more than `max_points`, and in another order. Here the search
-runs once per direction for all radii, in batches of queries, and works in any
-coordinate dimension (the reference's `BQWarp` insists on 3).
+The ball query is the one difference in the forward pass. It follows the
+reference's torch backend: a brute-force search for the `max_points` nearest
+points within the radius, nearest first and zero-padded. The reference itself
+runs its Warp backend on 3D points (Warp is one of its requirements), which
+keeps the first `max_points` points of the ball that its hash grid yields,
+whichever they are. So with `include_local_features`, this model agrees with
+the reference only under the torch backend, and weights trained with one
+selection do not carry over to the other. Mind also that a ball holding
+`max_points` points or more gives its nearest `max_points` here, whatever the
+radius. The search runs once per direction for all radii, in batches of
+queries, and works in any coordinate dimension (the reference's `BQWarp`
+insists on 3); it is quadratic in the number of points and repeated in every
+forward pass.
 
 The slicing temperature of every layer is clamped to [0.5, 5] and starts at 0.5,
 on the lower bound. Whether it then trains depends on the gradient that the
 clamp passes on its bounds: 1 in PyTorch up to 2.13, 0 since 2.14, where the
 reference's temperatures therefore get no gradient and stay at 0.5. This port
-passes 1, so the temperature is the learnable parameter the reference declares.
+passes 1, so a temperature can train upwards from its start; one that a step
+takes below 0.5 gets no gradient from then on, as in the reference on PyTorch
+up to 2.13.
 
 Arrays carry an explicit leading batch axis `(B, N, C)`, as in the other models
 of the zoo and the PyTorch reference in `test/_geotransolver_test.py`.
@@ -85,7 +95,7 @@ def _clamp(x, lo, hi):
 
 def _attend(q, k, v):
     """Scaled dot-product attention over the second-to-last axis."""
-    logits = jnp.einsum("...qd,...kd->...qk", q, k) / jnp.sqrt(q.shape[-1])
+    logits = jnp.einsum("...qd,...kd->...qk", q, k) / q.shape[-1] ** 0.5
     return jax.nn.softmax(logits, axis=-1) @ v
 
 
@@ -460,6 +470,11 @@ def ball_query(
     k = min(max_points, points.shape[1])
     if nearest is None:
         nearest = nearest_neighbors(points, queries, k, batch_size=batch_size)
+    elif nearest[0].shape[-1] < k:
+        raise ValueError(
+            f"`nearest` holds {nearest[0].shape[-1]} neighbors per query, but "
+            f"the ball query needs {k}"
+        )
     dist, index = nearest[0][..., :k], nearest[1][..., :k]
     inside = dist <= radius
     index = jnp.where(inside, index, 0)
@@ -673,6 +688,7 @@ class GlobalContextBuilder(eqx.Module):
     def __call__(
         self,
         local_positions: Sequence[Float[Array, "B N d"]] | None = None,
+        *,
         geometry: Float[Array, "B N_geo geometry_dim"] | None = None,
         global_embedding: Float[Array, "B N_g global_dim"] | None = None,
     ) -> tuple[
@@ -894,13 +910,14 @@ class GeoTransolver(eqx.Module):
           stream; only used, and then required, with `include_local_features`.
         - `global_embedding`: The global tokens, e.g. `(B, 1, global_dim)`.
         - `geometry`: The geometry point cloud; it need not have as many points
-          as the input.
+          as the input. Required with `include_local_features`.
         - `key`: Random key for dropout.
         - `inference`: Whether to disable dropout.
 
         As in the reference, a model built with `geometry_dim` or `global_dim`
-        may also be called without any context, and then only self-attends; it
-        cannot be called with only a part of its context.
+        but without local features may also be called without any context, and
+        then only self-attends; no model can be called with only a part of its
+        context.
 
         **Returns:**
         The prediction at the input points; a tuple of them, one per stream,
@@ -921,7 +938,9 @@ class GeoTransolver(eqx.Module):
             )
 
         builder = self.context_builder
-        context, local_features = builder(positions, geometry, global_embedding)
+        context, local_features = builder(
+            positions, geometry=geometry, global_embedding=global_embedding
+        )
         if builder.local_extractors is not None and local_features is None:
             raise ValueError("geometry is required if local features are enabled.")
         if context is not None and context.shape[-1] != builder.context_dim:

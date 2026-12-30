@@ -15,15 +15,23 @@ The torch reference is GeoTransolver of https://github.com/NVIDIA/physicsnemo
 It is taken from `physicsnemo/models/geotransolver/{geotransolver,
 context_projector}.py` and `physicsnemo/nn/module/{gale, physics_attention,
 mlp_layers, ball_query}.py`, with the torch backend of
-`physicsnemo/nn/functional/neighbors/radius_search` for the ball query. Edits:
-the Transformer Engine, Transolver++ (`plus`), structured-grid, FLARE, concrete
-dropout, activation checkpointing, domain-parallel (`ShardTensor`) and
-unbatched/unlimited radius-search branches are removed, with the arguments,
-imports, base classes and helpers that only they need; `Mlp` keeps only its
-Linear/activation stack; the einops `rearrange`s are spelled out as reshapes;
-the docstrings are shortened and the code is ruff-formatted. Module and
-parameter names and the forward math are unchanged, which
-`test_reference_copy_matches_physicsnemo` checks where PhysicsNeMo is installed.
+`physicsnemo/nn/functional/neighbors/radius_search` for the ball query (the
+reference itself dispatches 3D points to its Warp backend, which selects other
+neighbors). Edits: the Transformer Engine, Transolver++ (`plus`),
+structured-grid, FLARE, concrete dropout, activation checkpointing,
+domain-parallel (`ShardTensor`), `time` and unbatched/unlimited radius-search
+branches are removed, with the arguments, imports, base classes and helpers
+that only they need; so are the `return_*` flags,
+`forward_with_geometry_features` and the detached geometry tokens that
+`build_context` returns for it, the input validation of `GeoTransolver` and
+`GALEBlock`, and `BQWarp`'s forward mapping and grid reshapes; `Mlp` keeps only
+its Linear/activation stack and stands in for `_TransolverMlp`, which only adds
+a key remap for old checkpoints; `get_activation` becomes a three-entry table;
+the PhysicsNeMo `Module` base class becomes `nn.Module`; the einops
+`rearrange`s are spelled out as reshapes; the docstrings are shortened and the
+code is ruff-formatted. Module and parameter names and the forward math are
+unchanged, which `test_reference_copy_matches_physicsnemo` checks, with the
+torch backend forced on the original, where PhysicsNeMo is installed.
 """
 
 import itertools
@@ -896,9 +904,9 @@ BASE = dict(
     slice_num=6,
 )
 CONTEXT = dict(geometry_dim=3, global_dim=GLOBAL_DIM)
-# With ~27% of the cloud within the first radius, most of its queries find more
-# than 4 neighbors and some fewer; the second asks for more neighbors than
-# either cloud has points.
+# The balls of the first radius hold more than 4 points for some queries and
+# fewer, or none, for others; the second asks for more neighbors than either
+# cloud has points.
 LOCAL = dict(
     include_local_features=True,
     radii=[0.6, 1.2],
@@ -908,8 +916,10 @@ LOCAL = dict(
 # In the reference's argument names.
 CONFIGS = {
     "plain": BASE,
-    "context": BASE | dict(geometry_dim=7, global_dim=GLOBAL_DIM),
-    "concat_project": BASE | CONTEXT | dict(state_mixing_mode="concat_project"),
+    "context": BASE | dict(geometry_dim=7, global_dim=GLOBAL_DIM, act="silu"),
+    "concat_project": BASE
+    | CONTEXT
+    | dict(state_mixing_mode="concat_project", act="relu"),
     "local": BASE | CONTEXT | LOCAL,
     "multi_stream": BASE
     | CONTEXT
@@ -1054,6 +1064,8 @@ def test_ball_query_is_independent_of_the_batching():
     for i, n in ((index_batched, neighbors_batched), (index_shared, neighbors_shared)):
         assert np.array_equal(np.asarray(i), np.asarray(index))
         assert np.array_equal(np.asarray(n), np.asarray(neighbors))
+    with pytest.raises(ValueError, match="needs 5"):
+        query(nearest=eqx_geo.nearest_neighbors(points, queries, 3))
 
 
 def test_ball_query_gradient_reaches_only_the_gathered_points():
@@ -1076,6 +1088,13 @@ def test_ball_query_gradient_reaches_only_the_gathered_points():
         np.add.at(counts[b], order[b][inside[b]], 1)
     assert_close(grad_points, np.repeat(counts[..., None], 3, axis=-1))
     assert not jnp.any(grad_queries)
+
+    # The search itself carries no gradient, not even through its distances.
+    def total_distance(points, queries):
+        return jnp.sum(eqx_geo.nearest_neighbors(points, queries, 5)[0])
+
+    for g in jax.grad(total_distance, argnums=(0, 1))(points, queries):
+        assert not jnp.any(g)
 
 
 # ---------------------------------------------------------------------------
@@ -1106,6 +1125,38 @@ def test_dropout_is_only_active_in_training():
     assert np.array_equal(run(1, True), run(2, True))
     assert not np.allclose(run(1, False), run(2, False))
     assert not np.allclose(run(1, False), run(1, True))
+
+
+def test_dropout_acts_on_the_output_of_the_attention_only():
+    key = jr.key(0)
+    block = eqx_geo.GALEBlock(32, 4, num_slices=6, dropout=0.5, key=key)
+    x = jr.normal(jr.fold_in(key, 1), (BATCH, NUM_POINTS[0], 32))
+    k = jr.fold_in(key, 2)
+    dropout = eqx.nn.Dropout(0.5)
+
+    kept = block.attn(x, key=k, inference=True)
+    dropped = block.attn(x, key=k, inference=False)
+    assert_close(dropped, np.asarray(dropout(kept, key=k)))
+
+    normed = eqx_geo._apply(block.ln_1, x)
+    h = dropout(block.attn(normed, key=k, inference=True), key=k) + x
+    expected = block.mlp(eqx_geo._apply(block.ln_2, h)) + h
+    assert_close(block(x, key=k, inference=False), np.asarray(expected))
+
+
+def test_every_block_and_stream_gets_its_own_dropout_key():
+    config = CONFIGS["multi_stream"]
+    model = make_jax_model(config, jr.key(0), dropout=0.1)
+    seen = []
+
+    def record(h, context=None, *, key, inference=False):
+        seen.append(tuple(np.asarray(jr.key_data(key)).tolist()))
+        return h
+
+    recorder = eqx.tree_at(lambda m: m.blocks, model, [record] * len(model.blocks))
+    call(recorder, to_jax(make_inputs(config)), inference=False)
+
+    assert len(seen) == len(set(seen)) == config["n_layers"] * 2
 
 
 @pytest.mark.parametrize("name", ["local", "multi_stream"])
@@ -1278,11 +1329,45 @@ def test_init_matches_reference_scheme():
     for w in (jax_weights, torch_weights):
         assert np.abs(w).max() <= 1 + 1e-6
         assert abs(w.std() - 1 / np.sqrt(3)) < 0.02
+    # Layer by layer, and the biases too.
     for lin in _linears(model):
-        if lin.bias is not None:
-            assert np.abs(lin.bias).max() <= 1 / np.sqrt(lin.in_features) + 1e-6
+        if id(lin) not in orthogonal:
+            w = np.asarray(lin.weight) * np.sqrt(lin.in_features)
+            assert np.abs(w).max() <= 1 + 1e-6
+            assert abs(w.std() - 1 / np.sqrt(3)) < 0.15
+    jax_biases = np.concatenate(
+        [
+            np.ravel(lin.bias) * np.sqrt(lin.in_features)
+            for lin in _linears(model)
+            if lin.bias is not None
+        ]
+    )
+    torch_biases = np.concatenate(
+        [
+            m.bias.detach().numpy() * np.sqrt(m.in_features)
+            for m in torch_model.modules()
+            if isinstance(m, nn.Linear) and m.bias is not None
+        ]
+    )
+    assert len(jax_biases) == len(torch_biases)
+    for b in (jax_biases, torch_biases):
+        assert np.abs(b).max() <= 1 + 1e-6
+        assert abs(b.std() - 1 / np.sqrt(3)) < 0.02
+    # No two layers share their draw.
+    weights = [np.asarray(lin.weight) for lin in _linears(model)]
+    for i, w in enumerate(weights):
+        assert not any(v.shape == w.shape and np.allclose(v, w) for v in weights[:i])
+
+    params = eqx.filter(model, eqx.is_inexact_array)
+    temperatures = [
+        leaf
+        for path, leaf in jax.tree_util.tree_flatten_with_path(params)[0]
+        if torch_name(path).endswith("temperature")
+    ]
+    assert len(temperatures) == 6
+    for temperature in temperatures:
+        assert_close(temperature, np.full((1, 1, 4, 1), 0.5))
     for block in model.blocks:
-        assert_close(block.attn.temperature, np.full((1, 1, 4, 1), 0.5))
         assert block.attn.state_mixing == 0.0
 
 
@@ -1516,6 +1601,33 @@ def test_parity_at_initialization():
             assert np.asarray(g).all()
 
 
+def test_parity_in_float32():
+    """Single precision, which the float64 mode of this file otherwise hides: the
+    model must neither leave it nor lose the agreement."""
+    config = CONFIGS["local"]
+    torch.manual_seed(0)
+    torch_model = make_torch_model(config)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    inputs = make_inputs(config)
+
+    def to_float32(tree):
+        return jax.tree.map(
+            lambda x: x.astype(jnp.float32) if eqx.is_inexact_array(x) else x, tree
+        )
+
+    with torch.no_grad():
+        expected = torch_model.float()(**jax.tree.map(lambda t: t.float(), inputs))
+    got, grads = eqx.filter_value_and_grad(lambda m, i: jnp.sum(call(m, i) ** 2))(
+        to_float32(jax_model), to_float32(to_jax(inputs))
+    )
+    out = call(to_float32(jax_model), to_float32(to_jax(inputs)))
+
+    assert out.dtype == jnp.float32
+    assert got.dtype == jnp.float32
+    assert all(g.dtype == jnp.float32 for g in jax.tree.leaves(grads))
+    assert_close(out, expected, tol=1e-4)
+
+
 def test_parity_without_the_context(model_pair):
     """A model built for a context, called without any, only self-attends."""
     torch_model, jax_model, inputs = model_pair
@@ -1612,7 +1724,9 @@ def test_parity_context():
         )
     j = to_jax(inputs)
     context, local = jax_model.context_builder(
-        j["local_positions"], j["geometry"], j["global_embedding"]
+        j["local_positions"],
+        geometry=j["geometry"],
+        global_embedding=j["global_embedding"],
     )
 
     shape = (BATCH, config["n_head"], config["slice_num"], num_parts * head_dim)
