@@ -3,9 +3,9 @@ GeoTransolver JAX test.
 
 The reference of the parity tests is the GeoTransolver of the installed NVIDIA
 PhysicsNeMo (https://github.com/NVIDIA/physicsnemo). The `test` extra pins the
-release that they were checked against (`pip install -e ".[test]"`); it needs
-Python 3.11 or newer. Without PhysicsNeMo these tests are skipped and the others,
-which need neither it nor PyTorch, still run.
+release that they were checked against (`uv run --extra test pytest test/`).
+Without PhysicsNeMo these tests are skipped and the others, which need neither it
+nor PyTorch, still run.
 
 PhysicsNeMo searches the neighbors of 3D points with its Warp backend by default,
 which selects other neighbors than its torch backend, the one that
