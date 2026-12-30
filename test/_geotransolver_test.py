@@ -982,8 +982,8 @@ def assert_close(got, expected, tol=TOL):
     assert np.abs(got - expected).max() <= tol * scale
 
 
-def call(model, inputs, key=jr.key(0), inference=True):
-    return model(**inputs, key=key, inference=inference)
+def call(model, inputs, key=jr.key(0), inference=True, **kwargs):
+    return model(**inputs, key=key, inference=inference, **kwargs)
 
 
 def output_shapes(config, batch=BATCH):
@@ -1157,6 +1157,62 @@ def test_every_block_and_stream_gets_its_own_dropout_key():
     call(recorder, to_jax(make_inputs(config)), inference=False)
 
     assert len(seen) == len(set(seen)) == config["n_layers"] * 2
+
+
+@pytest.mark.parametrize("name", ["local", "multi_stream"])
+def test_precomputed_neighbors_replace_the_search(name, monkeypatch):
+    config = CONFIGS[name]
+    model = make_jax_model(config, jr.key(0))
+    inputs = to_jax(make_inputs(config))
+    positions, geometry = inputs["local_positions"], inputs["geometry"]
+
+    def loss(model, inputs, neighbors=None):
+        return sum(
+            jnp.sum(out**2)
+            for out in jax.tree.leaves(call(model, inputs, neighbors=neighbors))
+        )
+
+    expected = call(model, inputs)
+    expected_grads = eqx.filter_grad(loss)(model, inputs)
+    expected_input_grads = jax.grad(loss, argnums=1)(model, inputs)
+
+    neighbors = eqx.filter_jit(model.search_neighbors)(positions, geometry)
+    streams = 1 if isinstance(config["functional_dim"], int) else 2
+    assert len(neighbors) == streams
+    for n, (around_geometry, around_positions) in zip(NUM_POINTS, neighbors):
+        # As many as the largest neighborhood asks for, or as there are points.
+        assert around_geometry[1].shape == (BATCH, NUM_GEOMETRY, min(25, n))
+        assert around_positions[1].shape == (BATCH, n, min(25, NUM_GEOMETRY))
+
+    # With them, the model does not search.
+    def no_search(*args, **kwargs):
+        raise AssertionError("searched")
+
+    monkeypatch.setattr(eqx_geo, "nearest_neighbors", no_search)
+    with pytest.raises(AssertionError, match="searched"):
+        call(model, inputs)
+    got = call(model, inputs, neighbors=neighbors)
+    jitted = jax.jit(lambda m, i, n: call(m, i, neighbors=n))(model, inputs, neighbors)
+    grads = eqx.filter_grad(loss)(model, inputs, neighbors)
+    input_grads = jax.grad(loss, argnums=1)(model, inputs, neighbors)
+
+    for a, b in (
+        (got, expected),
+        (jitted, expected),
+        (grads, expected_grads),
+        (input_grads, expected_input_grads),
+    ):
+        leaves_a = jax.tree.leaves(eqx.filter(a, eqx.is_array))
+        leaves_b = jax.tree.leaves(eqx.filter(b, eqx.is_array))
+        assert len(leaves_a) == len(leaves_b) > 0
+        for x, y in zip(leaves_a, leaves_b):
+            assert_close(x, np.asarray(y), tol=1e-12)
+
+    # The neighbors of a batch are those of its samples.
+    first = jax.tree.map(lambda x: x[:1], (inputs, neighbors))
+    out = call(model, first[0], neighbors=first[1])
+    for x, y in zip(jax.tree.leaves(out), jax.tree.leaves(expected)):
+        assert_close(x, np.asarray(y[:1]))
 
 
 @pytest.mark.parametrize("name", ["local", "multi_stream"])
@@ -1409,6 +1465,40 @@ def test_call_validation():
         call(model, inputs | dict(geometry=None))
     with pytest.raises(ValueError, match="same number of streams"):
         call(model, inputs | dict(local_positions=(inputs["local_positions"],) * 2))
+
+    positions, geometry = inputs["local_positions"], inputs["geometry"]
+    neighbors = model.search_neighbors(positions, geometry)
+    with pytest.raises(ValueError, match=r"neighbors of 1 stream\(s\), got 2"):
+        call(model, inputs, neighbors=neighbors * 2)
+    with pytest.raises(ValueError, match=r"positions of 1 stream\(s\), got 2"):
+        model.search_neighbors((positions, positions), geometry)
+    # Of other point clouds: one position fewer leaves too few to choose from
+    # here, one geometry point fewer the wrong number of queries.
+    fewer = model.search_neighbors(positions[:, :-1], geometry)
+    with pytest.raises(ValueError, match="holds 22 neighbors"):
+        call(model, inputs, neighbors=fewer)
+    fewer = model.search_neighbors(positions, geometry[:, :-1])
+    with pytest.raises(ValueError, match="search around"):
+        call(model, inputs, neighbors=fewer)
+    # Of a model with smaller neighborhoods: too few neighbors.
+    small = make_jax_model(config | dict(neighbors_in_radius=[4, 8]), key)
+    with pytest.raises(ValueError, match="needs 23"):
+        call(model, inputs, neighbors=small.search_neighbors(positions, geometry))
+    # Of one with larger ones: enough, and the same result, as the radii decide.
+    large = make_jax_model(
+        config | dict(radii=[0.1, 3.0], neighbors_in_radius=[27, 9]), key
+    )
+    assert_close(
+        call(model, inputs, neighbors=large.search_neighbors(positions, geometry)),
+        np.asarray(call(model, inputs)),
+    )
+
+    context_model = make_jax_model(CONFIGS["context"], key)
+    context_inputs = to_jax(make_inputs(CONFIGS["context"]))
+    with pytest.raises(ValueError, match="Only a model with local features takes"):
+        call(context_model, context_inputs, neighbors=neighbors)
+    with pytest.raises(ValueError, match="Only a model with local features searches"):
+        context_model.search_neighbors(positions, geometry)
 
     plain = make_jax_model(CONFIGS["plain"], key)
     with pytest.raises(ValueError, match="context_dim=0"):
