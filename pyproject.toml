@@ -16,6 +16,13 @@ description = "Equinox model zoo"
 readme = "README.md"
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+# PyTorch and the reference models that the parity tests compare with.
+test = [
+    "nvidia-physicsnemo==2.3.0; python_version >= '3.11' and python_version < '3.15'",
+    "torch",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

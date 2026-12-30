@@ -7,7 +7,7 @@ Domains Using Multi-scale Geometry Aware Physics Attention Transformer"
 (https://arxiv.org/abs/2512.20399); the reference is
 `physicsnemo.models.geotransolver` with the GALE layers of
 `physicsnemo.nn.module.gale`, https://github.com/NVIDIA/physicsnemo at commit
-867625f. It is a Transolver whose slice attention is GALE (Geometry-Aware Latent
+867625f; the tests compare with release 2.3.0. It is a Transolver whose slice attention is GALE (Geometry-Aware Latent
 Embeddings): in every block, the slice tokens attend among themselves and, in
 parallel, cross-attend to a context that is computed once per forward pass, and
 the two results are blended. The context is itself a set of slice tokens,
@@ -54,7 +54,7 @@ takes below 0.5 gets no gradient from then on, as in the reference on PyTorch
 up to 2.13.
 
 Arrays carry an explicit leading batch axis `(B, N, C)`, as in the other models
-of the zoo and the PyTorch reference in `test/_geotransolver_test.py`.
+of the zoo and the reference.
 """
 
 import functools
