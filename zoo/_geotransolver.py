@@ -36,8 +36,8 @@ points within the radius, nearest first and zero-padded. The reference itself
 runs its Warp backend on 3D points (Warp is one of its requirements), which
 keeps the first `max_points` points of the ball that its hash grid yields,
 whichever they are. So with `include_local_features`, this model agrees with
-the reference only under the torch backend, and weights trained with one
-selection do not carry over to the other. Mind also that a ball holding
+the reference only under the torch backend, and the same weights give other
+outputs under the other selection. Mind also that a ball holding
 `max_points` points or more gives its nearest `max_points` here, whatever the
 radius. The search runs once per direction for all radii, in batches of
 queries, and works in any coordinate dimension (the reference's `BQWarp`
@@ -59,6 +59,7 @@ of the zoo and the PyTorch reference in `test/_geotransolver_test.py`.
 
 import functools
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -413,7 +414,7 @@ def nearest_neighbors(
     k: int,
     *,
     batch_size: int = _QUERY_BATCH_SIZE,
-) -> tuple[Float[Array, "B Q {k}"], Int[Array, "B Q {k}"]]:
+) -> Int[Array, "B Q {k}"]:
     """
     The `k` points nearest to every query, nearest first, by brute force.
 
@@ -424,21 +425,18 @@ def nearest_neighbors(
     - `batch_size`: Number of queries searched at once, per cloud.
 
     **Returns:**
-    The distances and the indices into `points`. Neither carries a gradient.
+    The indices into `points`.
     """
 
     def one_query(cloud, query):
-        neg_sq_dist, index = jax.lax.top_k(-jnp.sum((cloud - query) ** 2, axis=-1), k)
-        return jnp.sqrt(-neg_sq_dist), index
+        return jax.lax.top_k(-jnp.sum((cloud - query) ** 2, axis=-1), k)[1]
 
     def one_cloud(cloud, cloud_queries):
         return jax.lax.map(
             functools.partial(one_query, cloud), cloud_queries, batch_size=batch_size
         )
 
-    return jax.vmap(one_cloud)(
-        jax.lax.stop_gradient(points), jax.lax.stop_gradient(queries)
-    )
+    return jax.vmap(one_cloud)(points, queries)
 
 
 def ball_query(
@@ -447,7 +445,7 @@ def ball_query(
     radius: float,
     max_points: int,
     *,
-    nearest: tuple[Float[Array, "B Q k"], Int[Array, "B Q k"]] | None = None,
+    nearest: Int[Array, "B Q k"] | None = None,
     batch_size: int = _QUERY_BATCH_SIZE,
 ) -> tuple[Int[Array, "B Q {max_points}"], Float[Array, "B Q {max_points} d"]]:
     """
@@ -461,36 +459,53 @@ def ball_query(
     - `radius`: Search radius.
     - `max_points`: Number of neighbor slots per query.
     - `nearest`: The result of `nearest_neighbors(points, queries, k)` for some
-      `k >= min(max_points, P)`, to share one search among several radii.
+      `k >= min(max_points, P)`, to share one search among several radii or
+      calls. Its shape is checked against `queries`, but nothing can tell
+      whether its indices are those of `points`: out of another cloud they
+      gather other points, without an error.
     - `batch_size`: Number of queries searched at once, per cloud.
 
     **Returns:**
     The indices of the neighbors and the neighbors themselves, both zero in the
-    unused slots. The neighbors are differentiable with respect to `points`.
+    unused slots. The neighbors are differentiable with respect to `points`;
+    which points are neighbors is not differentiated.
     """
     k = min(max_points, points.shape[1])
     if nearest is None:
         nearest = nearest_neighbors(points, queries, k, batch_size=batch_size)
-    elif nearest[0].shape[:2] != queries.shape[:2]:
+    elif nearest.shape[:2] != queries.shape[:2]:
         raise ValueError(
-            f"`nearest` is the result of a search around {nearest[0].shape[:2]} "
-            f"(batch, queries), but there are {queries.shape[:2]}"
+            f"The neighbors were searched around {nearest.shape[:2]} (batch, "
+            f"queries), but there are {queries.shape[:2]}: they belong to other "
+            "point clouds"
         )
-    elif nearest[0].shape[-1] < k:
+    elif nearest.shape[-1] < k:
         raise ValueError(
-            f"`nearest` holds {nearest[0].shape[-1]} neighbors per query, but "
-            f"the ball query needs {k}"
+            f"The neighbors hold {nearest.shape[-1]} points per query, but the "
+            f"ball query needs {k}"
         )
-    dist, index = nearest[0][..., :k], nearest[1][..., :k]
-    inside = dist <= radius
-    index = jnp.where(inside, index, 0)
+    index = nearest[..., :k]
     neighbors = jax.vmap(lambda cloud, i: cloud[i])(points, index)
+    # The distances are measured here and not kept from the search, so that
+    # they are the same with and without a search of one's own.
+    offset = jax.lax.stop_gradient(neighbors - queries[:, :, None])
+    inside = jnp.sqrt(jnp.sum(offset**2, axis=-1)) <= radius
+    index = jnp.where(inside, index, 0)
     neighbors = jnp.where(inside[..., None], neighbors, 0)
     pad = max_points - k
     if pad:
         index = jnp.pad(index, ((0, 0), (0, 0), (0, pad)))
         neighbors = jnp.pad(neighbors, ((0, 0), (0, 0), (0, pad), (0, 0)))
     return index, neighbors
+
+
+class Neighbors(NamedTuple):
+    """The neighbor searches between the points of one input stream and the
+    geometry, as indices, nearest first: for every position its nearest
+    geometry points, and for every geometry point its nearest positions."""
+
+    around_positions: Int[Array, "B N k"]
+    around_geometry: Int[Array, "B N_geo k"]
 
 
 class GeometricFeatureProcessor(eqx.Module):
@@ -535,7 +550,7 @@ class GeometricFeatureProcessor(eqx.Module):
         points: Float[Array, "B P d"],
         queries: Float[Array, "B Q d"],
         *,
-        nearest: tuple[Float[Array, "B Q k"], Int[Array, "B Q k"]] | None = None,
+        nearest: Int[Array, "B Q k"] | None = None,
         batch_size: int = _QUERY_BATCH_SIZE,
     ) -> Float[Array, "B Q hidden_dim"]:
         """
@@ -614,27 +629,26 @@ class MultiScaleFeatureExtractor(eqx.Module):
         self,
         positions: Float[Array, "B N d"],
         geometry: Float[Array, "B N_geo d"],
-    ) -> tuple[
-        tuple[Float[Array, "B N_geo k"], Int[Array, "B N_geo k"]],
-        tuple[Float[Array, "B N k"], Int[Array, "B N k"]],
-    ]:
-        """The two neighbor searches of this stream, as `nearest_neighbors`
-        returns them: the positions nearest to every geometry point, for
-        `extract_context_features`, and the geometry points nearest to every
-        position, for `extract_local_features`."""
-        return self._nearest(positions, geometry), self._nearest(geometry, positions)
+    ) -> Neighbors:
+        """The two neighbor searches of this stream: the geometry points
+        nearest to every position, for `extract_local_features`, and the
+        positions nearest to every geometry point, for
+        `extract_context_features`."""
+        return Neighbors(
+            around_positions=self._nearest(geometry, positions),
+            around_geometry=self._nearest(positions, geometry),
+        )
 
     def extract_context_features(
         self,
         positions: Float[Array, "B N d"],
         geometry: Float[Array, "B N_geo d"],
         *,
-        nearest: tuple[Float[Array, "B N_geo k"], Int[Array, "B N_geo k"]]
-        | None = None,
+        nearest: Int[Array, "B N_geo k"] | None = None,
     ) -> list[Float[Array, "B H S D"]]:
         """Per scale, the positions around every geometry point, pooled over
-        the geometry into context tokens. `nearest` is the first result of
-        `search`, to skip the search."""
+        the geometry into context tokens. `nearest` is the `around_geometry`
+        of `search`, to skip the search."""
         features = self._features(positions, geometry, nearest)
         return [tokenize(f) for tokenize, f in zip(self.tokenizers, features)]
 
@@ -643,10 +657,10 @@ class MultiScaleFeatureExtractor(eqx.Module):
         positions: Float[Array, "B N d"],
         geometry: Float[Array, "B N_geo d"],
         *,
-        nearest: tuple[Float[Array, "B N k"], Int[Array, "B N k"]] | None = None,
+        nearest: Int[Array, "B N k"] | None = None,
     ) -> Float[Array, "B N hidden_dim*scales"]:
         """The geometry around every position, at all scales. `nearest` is the
-        second result of `search`, to skip the search."""
+        `around_positions` of `search`, to skip the search."""
         return jnp.concatenate(self._features(geometry, positions, nearest), axis=-1)
 
 
@@ -716,20 +730,24 @@ class GlobalContextBuilder(eqx.Module):
 
         self.context_dim = context_dim
 
+    def _check_streams(self, what, values):
+        if len(values) != len(self.local_extractors):
+            raise ValueError(
+                f"Expected the {what} of {len(self.local_extractors)} stream(s), "
+                f"got {len(values)}"
+            )
+
     def search(
         self,
         local_positions: Sequence[Float[Array, "B N d"]],
         geometry: Float[Array, "B N_geo geometry_dim"],
-    ) -> tuple:
-        """The neighbor searches of the local features, one entry per stream;
-        see `GeoTransolver.search_neighbors`."""
+    ) -> tuple[Neighbors, ...] | None:
+        """The neighbor searches of the local features, one `Neighbors` per
+        stream, or `None` without local features; see
+        `GeoTransolver.search_neighbors`."""
         if self.local_extractors is None:
-            raise ValueError("Only a model with local features searches neighbors.")
-        if len(local_positions) != len(self.local_extractors):
-            raise ValueError(
-                f"Expected the positions of {len(self.local_extractors)} "
-                f"stream(s), got {len(local_positions)}"
-            )
+            return None
+        self._check_streams("positions", local_positions)
         return tuple(
             extract.search(positions, geometry)
             for extract, positions in zip(self.local_extractors, local_positions)
@@ -741,7 +759,7 @@ class GlobalContextBuilder(eqx.Module):
         *,
         geometry: Float[Array, "B N_geo geometry_dim"] | None = None,
         global_embedding: Float[Array, "B N_g global_dim"] | None = None,
-        neighbors: Sequence | None = None,
+        neighbors: Neighbors | Sequence[Neighbors] | None = None,
     ) -> tuple[
         Float[Array, "B H S context_dim"] | None,
         list[Float[Array, "B N local_dim"]] | None,
@@ -752,7 +770,7 @@ class GlobalContextBuilder(eqx.Module):
         - `geometry`: The geometry point cloud.
         - `global_embedding`: The global tokens.
         - `neighbors`: The result of `search` for these positions and this
-          geometry, to skip the search.
+          geometry, to skip the search; a single `Neighbors` for one stream.
 
         **Returns:**
         The context of the GALE layers, the available parts concatenated along
@@ -767,16 +785,15 @@ class GlobalContextBuilder(eqx.Module):
                 raise ValueError(
                     "Local positions are required if local features are enabled."
                 )
+            self._check_streams("positions", local_positions)
             if neighbors is None:
                 neighbors = [(None, None)] * len(self.local_extractors)
-            elif len(neighbors) != len(self.local_extractors):
-                raise ValueError(
-                    f"Expected the neighbors of {len(self.local_extractors)} "
-                    f"stream(s), got {len(neighbors)}"
-                )
+            elif isinstance(neighbors, Neighbors):
+                neighbors = (neighbors,)
+            self._check_streams("neighbors", neighbors)
             if geometry is not None:
                 local_features = []
-                for extract, positions, (around_geometry, around_positions) in zip(
+                for extract, positions, (around_positions, around_geometry) in zip(
                     self.local_extractors, local_positions, neighbors
                 ):
                     parts += extract.extract_context_features(
@@ -970,26 +987,34 @@ class GeoTransolver(eqx.Module):
         self,
         local_positions: Float[Array, "B N d"] | Sequence[Float[Array, "B N d"]],
         geometry: Float[Array, "B N_geo geometry_dim"],
-    ) -> tuple:
+    ) -> Neighbors | tuple[Neighbors, ...] | None:
         """
-        The neighbor searches of the ball queries, to run them once for inputs
-        that are used again: pass the result to the model as `neighbors`. Only
-        for a model with `include_local_features`.
+        The neighbor searches of the ball queries, to run them once for point
+        clouds that are used again: pass the result to the model as `neighbors`.
 
         **Args:**
         - `local_positions`, `geometry`: As in `__call__`.
 
         **Returns:**
-        A tuple with one entry per stream: the positions nearest to every
-        geometry point and the geometry points nearest to every position, each
-        as the distances and the indices that `nearest_neighbors` returns, with
-        as many neighbors as the largest of `neighbors_in_radius`. All arrays
-        have the batch axis first, so that the neighbors of a batch are the
-        stacked neighbors of its samples. They are valid for these positions
-        and this geometry only, and for models with the same largest
-        `neighbors_in_radius` or a smaller one, whatever their radii.
+        `None` for a model without local features, which searches nothing.
+        Otherwise the `Neighbors` of the stream, or a tuple of them, one per
+        stream, if `local_positions` is a sequence: for every position the
+        indices of its nearest geometry points, `(B, N, k)`, and for every
+        geometry point those of its nearest positions, `(B, N_geo, k)`, nearest
+        first. `k` is the largest of `neighbors_in_radius`, or the number of
+        points to choose from if that is smaller.
+
+        The batch axis comes first, so the neighbors of a batch are those of
+        its samples, concatenated. They hold for these point clouds, and for
+        both of them moved together in a way that keeps the order of the
+        distances, such as a rotation, a translation or a uniform scaling.
+        They serve any model whose largest `neighbors_in_radius` is no larger,
+        whatever its radii.
         """
-        return self.context_builder.search(_as_tuple(local_positions), geometry)
+        neighbors = self.context_builder.search(_as_tuple(local_positions), geometry)
+        if neighbors is None or isinstance(local_positions, (tuple, list)):
+            return neighbors
+        return neighbors[0]
 
     def __call__(
         self,
@@ -1001,7 +1026,7 @@ class GeoTransolver(eqx.Module):
         global_embedding: Float[Array, "B N_g global_dim"] | None = None,
         geometry: Float[Array, "B N_geo geometry_dim"] | None = None,
         *,
-        neighbors: Sequence | None = None,
+        neighbors: Neighbors | Sequence[Neighbors] | None = None,
         key: Key,
         inference: bool = False,
     ) -> Float[Array, "B N out_dim"] | tuple[Float[Array, "B N out_dim"], ...]:

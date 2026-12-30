@@ -1089,12 +1089,11 @@ def test_ball_query_gradient_reaches_only_the_gathered_points():
     assert_close(grad_points, np.repeat(counts[..., None], 3, axis=-1))
     assert not jnp.any(grad_queries)
 
-    # The search itself carries no gradient, not even through its distances.
-    def total_distance(points, queries):
-        return jnp.sum(eqx_geo.nearest_neighbors(points, queries, 5)[0])
-
-    for g in jax.grad(total_distance, argnums=(0, 1))(points, queries):
-        assert not jnp.any(g)
+    # Nor does a distance of zero, of a query on a point, spoil the gradient.
+    grad_points, grad_queries = jax.grad(total, argnums=(0, 1))(points, points)
+    assert np.all(np.asarray(grad_points) >= 1)
+    assert np.all(np.isfinite(np.asarray(grad_points)))
+    assert not jnp.any(grad_queries)
 
 
 # ---------------------------------------------------------------------------
@@ -1177,12 +1176,18 @@ def test_precomputed_neighbors_replace_the_search(name, monkeypatch):
     expected_input_grads = jax.grad(loss, argnums=1)(model, inputs)
 
     neighbors = eqx.filter_jit(model.search_neighbors)(positions, geometry)
-    streams = 1 if isinstance(config["functional_dim"], int) else 2
-    assert len(neighbors) == streams
-    for n, (around_geometry, around_positions) in zip(NUM_POINTS, neighbors):
-        # As many as the largest neighborhood asks for, or as there are points.
-        assert around_geometry[1].shape == (BATCH, NUM_GEOMETRY, min(25, n))
-        assert around_positions[1].shape == (BATCH, n, min(25, NUM_GEOMETRY))
+    if isinstance(config["functional_dim"], int):
+        assert isinstance(neighbors, eqx_geo.Neighbors)
+        per_stream = (neighbors,)
+    else:
+        assert isinstance(neighbors, tuple) and len(neighbors) == 2
+        per_stream = neighbors
+    for n, stream_neighbors in zip(NUM_POINTS, per_stream):
+        assert isinstance(stream_neighbors, eqx_geo.Neighbors)
+        # The clouds are smaller than the largest neighborhood, of 25.
+        assert stream_neighbors.around_positions.shape == (BATCH, n, NUM_GEOMETRY)
+        assert stream_neighbors.around_geometry.shape == (BATCH, NUM_GEOMETRY, n)
+        assert jnp.issubdtype(stream_neighbors.around_positions.dtype, jnp.integer)
 
     # With them, the model does not search.
     def no_search(*args, **kwargs):
@@ -1208,11 +1213,126 @@ def test_precomputed_neighbors_replace_the_search(name, monkeypatch):
         for x, y in zip(leaves_a, leaves_b):
             assert_close(x, np.asarray(y), tol=1e-12)
 
-    # The neighbors of a batch are those of its samples.
-    first = jax.tree.map(lambda x: x[:1], (inputs, neighbors))
-    out = call(model, first[0], neighbors=first[1])
-    for x, y in zip(jax.tree.leaves(out), jax.tree.leaves(expected)):
-        assert_close(x, np.asarray(y[:1]))
+    # A model without local features has nothing to search.
+    monkeypatch.undo()
+    context_model = make_jax_model(CONFIGS["context"], jr.key(0))
+    context_inputs = to_jax(make_inputs(CONFIGS["context"]))
+    assert context_model.search_neighbors(positions, geometry) is None
+    assert_close(
+        call(context_model, context_inputs, neighbors=None),
+        np.asarray(call(context_model, context_inputs)),
+    )
+
+
+# Neighborhoods smaller than the clouds, unlike those of `LOCAL`, so that the
+# search has to choose.
+SMALL_LOCAL = CONFIGS["multi_stream"] | dict(neighbors_in_radius=[4, 9])
+
+
+def test_precomputed_neighbors_in_a_jitted_training_step(monkeypatch):
+    model = make_jax_model(SMALL_LOCAL, jr.key(0), dropout=0.1)
+    inputs = to_jax(make_inputs(SMALL_LOCAL))
+    neighbors = model.search_neighbors(inputs["local_positions"], inputs["geometry"])
+    for n, stream_neighbors in zip(NUM_POINTS, neighbors):
+        assert stream_neighbors.around_positions.shape == (BATCH, n, 9)
+        assert stream_neighbors.around_geometry.shape == (BATCH, NUM_GEOMETRY, 9)
+
+    @eqx.filter_jit
+    @eqx.filter_value_and_grad
+    def step(model, inputs, neighbors, key):
+        outs = call(model, inputs, key=key, inference=False, neighbors=neighbors)
+        return sum(jnp.sum(out**2) for out in outs)
+
+    key = jr.key(3)
+    expected_value, expected_grads = step(model, inputs, None, key)
+
+    # In training too, the model does not search when it has the neighbors.
+    def no_search(*args, **kwargs):
+        raise AssertionError("searched")
+
+    monkeypatch.setattr(eqx_geo, "nearest_neighbors", no_search)
+    value, grads = step(model, inputs, neighbors, key)
+    assert_close(value, np.asarray(expected_value), tol=1e-12)
+    leaves = jax.tree.leaves(grads)
+    assert len(leaves) == len(jax.tree.leaves(expected_grads)) > 0
+    for g, e in zip(leaves, jax.tree.leaves(expected_grads)):
+        assert_close(g, np.asarray(e), tol=1e-12)
+    # Dropout was on.
+    assert not np.allclose(value, step(model, inputs, neighbors, jr.key(4))[0])
+
+
+def test_neighbors_serve_a_model_with_smaller_neighborhoods():
+    model = make_jax_model(SMALL_LOCAL, jr.key(0))
+    inputs = to_jax(make_inputs(SMALL_LOCAL))
+    clouds = inputs["local_positions"], inputs["geometry"]
+    # Other radii, and more neighbors than `model` needs at either scale.
+    other = make_jax_model(
+        SMALL_LOCAL | dict(radii=[0.1, 3.0], neighbors_in_radius=[12, 6]), jr.key(1)
+    )
+    longer = other.search_neighbors(*clouds)
+    assert longer[0].around_positions.shape == (BATCH, NUM_POINTS[0], 12)
+
+    for a, b in zip(longer, model.search_neighbors(*clouds)):
+        assert np.array_equal(a.around_positions[..., :9], b.around_positions)
+        assert np.array_equal(a.around_geometry[..., :9], b.around_geometry)
+    for got, expected in zip(
+        call(model, inputs, neighbors=longer), call(model, inputs)
+    ):
+        assert_close(got, np.asarray(expected), tol=1e-12)
+
+
+@pytest.mark.parametrize("jit", [False, True])
+def test_neighbors_of_a_batch_are_those_of_its_samples(jit):
+    model = make_jax_model(SMALL_LOCAL, jr.key(0))
+    inputs = to_jax(make_inputs(SMALL_LOCAL))
+    positions, geometry = inputs["local_positions"], inputs["geometry"]
+    search = eqx.filter_jit(model.search_neighbors) if jit else model.search_neighbors
+
+    # Searched sample by sample, as a dataset would store them, then collated.
+    samples = [
+        search(tuple(p[b : b + 1] for p in positions), geometry[b : b + 1])
+        for b in range(BATCH)
+    ]
+    collated = jax.tree.map(lambda *xs: jnp.concatenate(xs), *samples)
+    batch = model.search_neighbors(positions, geometry)
+    for a, b in zip(jax.tree.leaves(collated), jax.tree.leaves(batch), strict=True):
+        assert np.array_equal(a, b)
+    for got, expected in zip(
+        call(model, inputs, neighbors=collated), call(model, inputs)
+    ):
+        assert np.array_equal(got, expected)
+
+    # And the other way: a sample of the batch, with its part of the neighbors.
+    first = jax.tree.map(lambda x: x[:1], (inputs, batch))
+    for got, expected in zip(
+        call(model, first[0], neighbors=first[1]), call(model, inputs)
+    ):
+        assert_close(got, np.asarray(expected[:1]))
+
+
+def test_neighbors_hold_for_rotated_and_scaled_clouds():
+    model = make_jax_model(SMALL_LOCAL, jr.key(0))
+    inputs = to_jax(make_inputs(SMALL_LOCAL))
+    neighbors = model.search_neighbors(inputs["local_positions"], inputs["geometry"])
+
+    rotation = jnp.linalg.qr(jr.normal(jr.key(5), (3, 3)))[0]
+
+    def move(x):
+        return 0.6 * x @ rotation + jnp.array([0.3, -1.0, 2.0])
+
+    moved = inputs | dict(
+        local_positions=tuple(move(p) for p in inputs["local_positions"]),
+        geometry=move(inputs["geometry"]),
+    )
+    fresh = model.search_neighbors(moved["local_positions"], moved["geometry"])
+    for a, b in zip(jax.tree.leaves(neighbors), jax.tree.leaves(fresh), strict=True):
+        assert np.array_equal(a, b)
+    # The balls hold other points than before, which the old neighbors serve.
+    for got, expected, before in zip(
+        call(model, moved, neighbors=neighbors), call(model, moved), call(model, inputs)
+    ):
+        assert_close(got, np.asarray(expected), tol=1e-12)
+        assert not np.allclose(got, before)
 
 
 @pytest.mark.parametrize("name", ["local", "multi_stream"])
@@ -1409,10 +1529,14 @@ def test_init_matches_reference_scheme():
     for b in (jax_biases, torch_biases):
         assert np.abs(b).max() <= 1 + 1e-6
         assert abs(b.std() - 1 / np.sqrt(3)) < 0.02
-    # No two layers share their draw.
-    weights = [np.asarray(lin.weight) for lin in _linears(model)]
-    for i, w in enumerate(weights):
-        assert not any(v.shape == w.shape and np.allclose(v, w) for v in weights[:i])
+    # No two layers share their draw, nor do those of two streams.
+    for m in (model, make_jax_model(CONFIGS["multi_stream"], jr.key(0))):
+        weights = [np.asarray(lin.weight) for lin in _linears(m)]
+        assert len(weights) > 20
+        for i, w in enumerate(weights):
+            assert not any(
+                v.shape == w.shape and np.allclose(v, w) for v in weights[:i]
+            )
 
     params = eqx.filter(model, eqx.is_inexact_array)
     temperatures = [
@@ -1469,36 +1593,37 @@ def test_call_validation():
     positions, geometry = inputs["local_positions"], inputs["geometry"]
     neighbors = model.search_neighbors(positions, geometry)
     with pytest.raises(ValueError, match=r"neighbors of 1 stream\(s\), got 2"):
-        call(model, inputs, neighbors=neighbors * 2)
+        call(model, inputs, neighbors=(neighbors, neighbors))
     with pytest.raises(ValueError, match=r"positions of 1 stream\(s\), got 2"):
         model.search_neighbors((positions, positions), geometry)
+    with pytest.raises(ValueError, match=r"positions of 1 stream\(s\), got 2"):
+        model.context_builder((positions, positions), geometry=geometry)
+    # A plain pair of arrays in place of the `Neighbors` works, in a sequence.
+    assert_close(
+        call(model, inputs, neighbors=[tuple(neighbors)]),
+        np.asarray(call(model, inputs)),
+    )
     # Of other point clouds: one position fewer leaves too few to choose from
     # here, one geometry point fewer the wrong number of queries.
     fewer = model.search_neighbors(positions[:, :-1], geometry)
-    with pytest.raises(ValueError, match="holds 22 neighbors"):
+    with pytest.raises(ValueError, match="hold 22 points per query"):
         call(model, inputs, neighbors=fewer)
     fewer = model.search_neighbors(positions, geometry[:, :-1])
-    with pytest.raises(ValueError, match="search around"):
+    with pytest.raises(ValueError, match="other point clouds"):
         call(model, inputs, neighbors=fewer)
+    with pytest.raises(ValueError, match="other point clouds"):
+        call(model, inputs, neighbors=jax.tree.map(lambda x: x[:1], neighbors))
+    with pytest.raises(ValueError, match="other point clouds"):
+        jax.jit(lambda i, n: call(model, i, neighbors=n))(inputs, fewer)
     # Of a model with smaller neighborhoods: too few neighbors.
     small = make_jax_model(config | dict(neighbors_in_radius=[4, 8]), key)
-    with pytest.raises(ValueError, match="needs 23"):
+    with pytest.raises(ValueError, match="hold 8 points per query.*needs 23"):
         call(model, inputs, neighbors=small.search_neighbors(positions, geometry))
-    # Of one with larger ones: enough, and the same result, as the radii decide.
-    large = make_jax_model(
-        config | dict(radii=[0.1, 3.0], neighbors_in_radius=[27, 9]), key
-    )
-    assert_close(
-        call(model, inputs, neighbors=large.search_neighbors(positions, geometry)),
-        np.asarray(call(model, inputs)),
-    )
 
     context_model = make_jax_model(CONFIGS["context"], key)
     context_inputs = to_jax(make_inputs(CONFIGS["context"]))
     with pytest.raises(ValueError, match="Only a model with local features takes"):
         call(context_model, context_inputs, neighbors=neighbors)
-    with pytest.raises(ValueError, match="Only a model with local features searches"):
-        context_model.search_neighbors(positions, geometry)
 
     plain = make_jax_model(CONFIGS["plain"], key)
     with pytest.raises(ValueError, match="context_dim=0"):
