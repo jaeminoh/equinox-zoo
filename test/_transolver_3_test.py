@@ -412,6 +412,7 @@ import jax.numpy as jnp  # noqa: E402
 import jax.random as jr  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
+from _parity import t2j  # noqa: E402
 
 from zoo._transolver_3 import (  # noqa: E402
     PhysicsAttentionIrregularMesh,
@@ -440,10 +441,6 @@ def make_jax_model(key):
         mlp_ratio=1,
         key=key,
     )
-
-
-def t2j(x):
-    return jnp.asarray(x.detach().numpy(), dtype=jnp.float64)
 
 
 def max_abs_diff(jax_array, torch_tensor):

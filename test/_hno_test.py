@@ -543,6 +543,14 @@ import equinox as eqx  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import jax.random as jr  # noqa: E402
 import pytest  # noqa: E402
+from _parity import (  # noqa: E402
+    assert_close,
+    from_torch,
+    linears,
+    param_names,
+    perturb_,
+    t2j,
+)
 
 from zoo import _hno as eqx_hno  # noqa: E402
 
@@ -553,18 +561,16 @@ MLP_RATIO = 1.3  # int(32 * 1.3) = 41: exercises the reference's int() truncatio
 REF = 4
 BATCH, NUM_POINTS = 2, 23
 
-TOL = 1e-10
-
 # JAX parameter path -> torch parameter name, for the parts that are named
 # differently; torch wraps the Linear of `to_out` and `linear_pre` in a Sequential.
-AIRFRANS_RENAMES = {
-    "to_q": "to_q_h",
-    "to_k": "to_k_h",
-    "to_out": "to_out.0",
-    "linear_pre": "linear_pre.0",
-    "token_temperature": "temp_token",
-}
-SHAPENETCAR_RENAMES = {"to_out": "to_out.0"}
+AIRFRANS_RENAMES = [
+    (r"\bto_q\b", "to_q_h"),
+    (r"\bto_k\b", "to_k_h"),
+    (r"\bto_out\b", "to_out.0"),
+    (r"\blinear_pre\b", "linear_pre.0"),
+    (r"\btoken_temperature\b", "temp_token"),
+]
+SHAPENETCAR_RENAMES = [(r"\bto_out\b", "to_out.0")]
 
 
 def make_jax_model(key, *, unified_pos=False, dropout=0.0, **kwargs):
@@ -604,18 +610,6 @@ def make_inputs(key, batch=BATCH):
         jr.normal(kx, (batch, NUM_POINTS, SPACE_DIM)),
         jr.normal(kf, (batch, NUM_POINTS, FUN_DIM)),
     )
-
-
-def t2j(x):
-    return jnp.asarray(x.detach().numpy(), dtype=jnp.float64)
-
-
-def assert_close(got, expected, tol=TOL):
-    got = np.asarray(got)
-    expected = expected.detach().numpy() if torch.is_tensor(expected) else expected
-    assert got.shape == expected.shape
-    scale = max(1.0, np.abs(expected).max())
-    assert np.abs(got - expected).max() <= tol * scale
 
 
 # ---------------------------------------------------------------------------
@@ -833,11 +827,6 @@ def test_unified_pos_needs_2d_or_3d_coordinates():
         eqx_hno.HNO(space_dim=4, unified_pos=True, key=jr.key(0))
 
 
-def _linears(model):
-    is_linear = lambda x: isinstance(x, eqx.nn.Linear)  # noqa: E731
-    return [x for x in jax.tree.leaves(model, is_leaf=is_linear) if is_linear(x)]
-
-
 def test_init_weights_matches_reference_scheme():
     """Every `Linear` weight, `in_project_slice` included, is N(0, 0.02^2) and
     every bias zero, as the reference's `initialize_weights` leaves them."""
@@ -847,7 +836,7 @@ def test_init_weights_matches_reference_scheme():
     model = eqx_hno.init_weights(
         make_jax_model(jr.key(0), unified_pos=True), key=jr.key(1)
     )
-    jax_linears = _linears(model)
+    jax_linears = linears(model)
     assert len(jax_linears) == len(torch_linears)
 
     def weight_std(weights):
@@ -868,46 +857,6 @@ def test_init_weights_matches_reference_scheme():
 # ---------------------------------------------------------------------------
 # Copying PyTorch weights into the Equinox model
 # ---------------------------------------------------------------------------
-def torch_name(path, renames):
-    """`.blocks[0].attn.to_q.weight` -> `blocks.0.attn.to_q_h.weight`."""
-    parts = []
-    for k in path:
-        if isinstance(k, jax.tree_util.GetAttrKey):
-            parts.append(renames.get(k.name, k.name))
-        else:
-            parts.append(str(k.idx))
-    return ".".join(parts)
-
-
-def param_names(jax_model, renames):
-    params = eqx.filter(jax_model, eqx.is_inexact_array)
-    paths = jax.tree_util.tree_flatten_with_path(params)[0]
-    return [torch_name(path, renames) for path, _ in paths]
-
-
-def from_torch(jax_model, torch_module, renames, *, grad=False):
-    """`jax_model` with every parameter (or, with `grad`, its gradient) taken
-    from the torch parameter of the same name."""
-    params, static = eqx.partition(jax_model, eqx.is_inexact_array)
-    torch_params = dict(torch_module.named_parameters())
-
-    def take(path, leaf):
-        p = torch_params[torch_name(path, renames)]
-        assert tuple(p.shape) == leaf.shape
-        return t2j(p.grad if grad else p)
-
-    return eqx.combine(jax.tree_util.tree_map_with_path(take, params), static)
-
-
-def perturb_(torch_module):
-    """Move every parameter off its structured init (zero biases, unit norms,
-    equal temperatures), so that a mis-copied one cannot go unnoticed."""
-    with torch.no_grad():
-        for name, p in torch_module.named_parameters():
-            noise = 0.1 * torch.randn_like(p)
-            p.add_(noise.abs() if "temp" in name else noise)
-
-
 def make_torch_model(unified_pos, perturb=True):
     model = HNO(
         space_dim=SPACE_DIM + FUN_DIM,

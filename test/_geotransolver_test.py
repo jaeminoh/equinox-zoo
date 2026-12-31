@@ -22,6 +22,15 @@ import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
 import pytest
+from _parity import (
+    assert_close,
+    from_torch,
+    linears,
+    param_names,
+    perturb_,
+    t2j,
+    torch_name,
+)
 
 from zoo import _geotransolver as eqx_geo
 
@@ -67,8 +76,6 @@ NUM_POINTS = (23, 17)  # per input stream
 NUM_GEOMETRY, NUM_GLOBAL = 19, 2
 GLOBAL_DIM = 3
 BOX = 1.5  # the points live in [0, BOX]^3
-
-TOL = 1e-10
 
 BASE = dict(
     functional_dim=5,
@@ -152,18 +159,6 @@ def to_jax(tree):
 
 def to_torch(tree):
     return jax.tree.map(torch.from_numpy, tree)
-
-
-def t2n(x):
-    return x.detach().numpy()
-
-
-def assert_close(got, expected, tol=TOL):
-    got = np.asarray(got)
-    expected = t2n(expected) if hasattr(expected, "detach") else np.asarray(expected)
-    assert got.shape == expected.shape
-    scale = max(1.0, np.abs(expected).max())
-    assert np.abs(got - expected).max() <= tol * scale
 
 
 def call(model, inputs, key=jr.key(0), inference=True, **kwargs):
@@ -653,14 +648,6 @@ def test_slices_pool_a_weighted_mean():
     assert_close(projector(x), np.asarray(tokens))
 
 
-def _is_linear(x):
-    return isinstance(x, eqx.nn.Linear)
-
-
-def _linears(model):
-    return [x for x in jax.tree.leaves(model, is_leaf=_is_linear) if _is_linear(x)]
-
-
 def is_orthogonal(w):
     gram = w @ w.T if w.shape[0] <= w.shape[1] else w.T @ w
     return np.allclose(gram, np.eye(len(gram)), atol=1e-6)
@@ -696,13 +683,13 @@ def test_init():
     assert_torch_default_init(
         [
             (np.asarray(lin.weight), None if lin.bias is None else np.asarray(lin.bias))
-            for lin in _linears(model)
+            for lin in linears(model)
             if not any(lin is o for o in orthogonal)
         ]
     )
     # No two layers share their draw, nor do those of two streams.
     for m in (model, make_jax_model(CONFIGS["multi_stream"], jr.key(0))):
-        weights = [np.asarray(lin.weight) for lin in _linears(m)]
+        weights = [np.asarray(lin.weight) for lin in linears(m)]
         assert len(weights) > 20
         for i, w in enumerate(weights):
             assert not any(
@@ -713,7 +700,7 @@ def test_init():
     temperatures = [
         leaf
         for path, leaf in jax.tree_util.tree_flatten_with_path(params)[0]
-        if torch_name(path).endswith("temperature")
+        if torch_name(path, RENAMES).endswith("temperature")
     ]
     assert len(temperatures) == 6
     for temperature in temperatures:
@@ -820,46 +807,6 @@ RENAMES = [
 ]
 
 
-def torch_name(path):
-    """`.blocks[0].mlp.layers[1].weight` -> `blocks.0.ln_mlp1.1.layers.2.weight`."""
-    name = ".".join(
-        k.name if isinstance(k, jax.tree_util.GetAttrKey) else str(k.idx) for k in path
-    )
-    for pattern, replacement in RENAMES:
-        name = re.sub(pattern, replacement, name)
-    return name
-
-
-def param_names(jax_model):
-    params = eqx.filter(jax_model, eqx.is_inexact_array)
-    paths = jax.tree_util.tree_flatten_with_path(params)[0]
-    return [torch_name(path) for path, _ in paths]
-
-
-def from_torch(jax_model, torch_module, *, grad=False):
-    """`jax_model` with every parameter (or, with `grad`, its gradient) taken
-    from the torch parameter of the same name."""
-    params, static = eqx.partition(jax_model, eqx.is_inexact_array)
-    torch_params = dict(torch_module.named_parameters())
-
-    def take(path, leaf):
-        p = torch_params[torch_name(path)]
-        assert tuple(p.shape) == leaf.shape
-        return jnp.asarray(t2n(p.grad if grad else p))
-
-    return eqx.combine(jax.tree_util.tree_map_with_path(take, params), static)
-
-
-def perturb_(torch_module):
-    """Move every parameter off its structured init (unit norms, zero norm
-    biases and mixing weights, equal temperatures), so that a mis-copied one
-    cannot go unnoticed."""
-    with torch.no_grad():
-        for name, p in torch_module.named_parameters():
-            noise = 0.1 * torch.randn_like(p)
-            p.add_(noise.abs() if "temperature" in name else noise)
-
-
 def make_torch_model(config, perturb=True):
     model = GeoTransolver(**config, use_te=False).double().eval()
     if perturb:
@@ -877,7 +824,7 @@ def model_pair(request):
     config = CONFIGS[request.param]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     return torch_model, jax_model, make_inputs(config)
 
 
@@ -890,7 +837,7 @@ def test_reference_has_the_init_of_the_port():
     torch.manual_seed(0)
     torch_model = make_torch_model(CONFIGS["local"], perturb=False)
     linears = {
-        name: (t2n(m.weight), None if m.bias is None else t2n(m.bias))
+        name: (t2j(m.weight), None if m.bias is None else t2j(m.bias))
         for name, m in torch_model.named_modules()
         if isinstance(m, nn.Linear)
     }
@@ -910,7 +857,7 @@ def test_reference_has_the_init_of_the_port():
 @needs_physicsnemo
 def test_param_map_covers_every_torch_parameter(model_pair):
     torch_model, jax_model, _ = model_pair
-    names = param_names(jax_model)
+    names = param_names(jax_model, RENAMES)
     torch_names = {n for n, _ in torch_model.named_parameters()}
     if jax_model.context_builder.context_dim == 0:
         # Without a context, the reference still carries the cross-attention
@@ -950,7 +897,7 @@ def test_parity_forward_and_gradients(model_pair):
     for g, e in zip(jax.tree.leaves(got), jax.tree.leaves(expected)):
         assert_close(g, e)
 
-    expected_grads = from_torch(jax_model, torch_model, grad=True)
+    expected_grads = from_torch(jax_model, torch_model, RENAMES, grad=True)
     got_leaves = jax.tree.leaves(eqx.filter(grads, eqx.is_inexact_array))
     expected_leaves = jax.tree.leaves(eqx.filter(expected_grads, eqx.is_inexact_array))
     assert len(got_leaves) == len(expected_leaves)
@@ -987,10 +934,12 @@ def test_parity_at_initialization():
             if is_temperature(name):
                 assert (p == 0.5).all()
                 p.copy_(torch.nextafter(p, torch.ones_like(p)))
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     jax_model = jax.tree_util.tree_map_with_path(
         lambda path, leaf: (
-            jnp.full_like(leaf, 0.5) if is_temperature(torch_name(path)) else leaf
+            jnp.full_like(leaf, 0.5)
+            if is_temperature(torch_name(path, RENAMES))
+            else leaf
         ),
         jax_model,
     )
@@ -999,8 +948,8 @@ def test_parity_at_initialization():
     torch_model(**to_torch(inputs)).square().sum().backward()
     grads = eqx.filter_grad(lambda m: jnp.sum(call(m, to_jax(inputs)) ** 2))(jax_model)
 
-    expected = from_torch(jax_model, torch_model, grad=True)
-    names = param_names(jax_model)
+    expected = from_torch(jax_model, torch_model, RENAMES, grad=True)
+    names = param_names(jax_model, RENAMES)
     got_leaves = jax.tree.leaves(eqx.filter(grads, eqx.is_inexact_array))
     expected_leaves = jax.tree.leaves(eqx.filter(expected, eqx.is_inexact_array))
     assert sum(map(is_temperature, names)) == 6
@@ -1017,7 +966,7 @@ def test_parity_in_float32():
     config = CONFIGS["local"]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     inputs = make_inputs(config)
 
     def to_float32(tree):
@@ -1061,7 +1010,7 @@ def attention_pair(request):
     config = CONFIGS[request.param]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     torch.manual_seed(2)
     head_dim = config["n_hidden"] // config["n_head"]
     x = torch.randn(BATCH, NUM_POINTS[0], config["n_hidden"], dtype=torch.float64)
@@ -1098,7 +1047,7 @@ def test_parity_attention_stages(attention_pair):
         # The staging is the reference forward.
         assert_close(out_t, torch_attn((x,), context)[0])
         self_only_t = torch_attn((x,))[0]
-    x, context, key = jnp.asarray(t2n(x)), jnp.asarray(t2n(context)), jr.key(0)
+    x, context, key = t2j(x), t2j(context), jr.key(0)
 
     weights, tokens = jax_attn.slice(x)
     assert_close(weights, weights_t)
@@ -1125,7 +1074,7 @@ def test_parity_context():
     config = CONFIGS["multi_stream"]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     inputs = make_inputs(config)
     head_dim = config["n_hidden"] // config["n_head"]
     num_parts = len(config["radii"]) * len(config["functional_dim"]) + 2
