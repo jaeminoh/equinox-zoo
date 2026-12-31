@@ -12,8 +12,12 @@ which selects other neighbors than its torch backend, the one that
 `zoo/_geotransolver.py` ports. The tests force the torch backend.
 """
 
+from __future__ import annotations
+
 import functools
 import importlib.util
+from collections.abc import Iterator
+from typing import Any
 import re
 
 import equinox as eqx
@@ -23,6 +27,7 @@ import jax.random as jr
 import numpy as np
 import pytest
 from _parity import (
+    Renames,
     assert_close,
     from_torch,
     linears,
@@ -31,6 +36,7 @@ from _parity import (
     t2j,
     torch_name,
 )
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree
 
 from zoo import _geotransolver as eqx_geo
 
@@ -57,7 +63,7 @@ needs_physicsnemo = pytest.mark.skipif(
 
 
 @pytest.fixture(scope="module", autouse=True)
-def torch_backend_of_the_ball_query():
+def torch_backend_of_the_ball_query() -> Iterator[None]:
     """Make the reference models search with the torch backend."""
     with pytest.MonkeyPatch.context() as patch:
         if HAS_PHYSICSNEMO:
@@ -76,6 +82,8 @@ NUM_POINTS = (23, 17)  # per input stream
 NUM_GEOMETRY, NUM_GLOBAL = 19, 2
 GLOBAL_DIM = 3
 BOX = 1.5  # the points live in [0, BOX]^3
+
+Config = dict[str, Any]
 
 BASE = dict(
     functional_dim=5,
@@ -118,23 +126,25 @@ JAX_ARGUMENT_NAMES = {
 }
 
 
-def make_jax_model(config, key, **kwargs):
+def make_jax_model(
+    config: Config, key: PRNGKeyArray, **kwargs: Any
+) -> eqx_geo.GeoTransolver:
     config = {JAX_ARGUMENT_NAMES.get(k, k): v for k, v in config.items()}
     return eqx_geo.GeoTransolver(**config, key=key, **kwargs)
 
 
-def as_tuple(x):
+def as_tuple(x: Any) -> tuple:
     return x if isinstance(x, tuple) else (x,)
 
 
-def make_inputs(config, seed=1, batch=BATCH):
+def make_inputs(config: Config, seed: int = 1, batch: int = BATCH) -> dict[str, Any]:
     """The forward arguments of `config`'s model, as float64 NumPy arrays."""
     rng = np.random.default_rng(seed)
 
-    def normal(*shape):
+    def normal(*shape: int) -> np.ndarray:
         return rng.standard_normal((batch, *shape))
 
-    def cloud(n):
+    def cloud(n: int) -> Float[np.ndarray, "batch n 3"]:
         return BOX * rng.random((batch, n, 3))
 
     single = isinstance(config["functional_dim"], int)
@@ -153,19 +163,27 @@ def make_inputs(config, seed=1, batch=BATCH):
     return inputs
 
 
-def to_jax(tree):
+def to_jax(tree: PyTree[np.ndarray]) -> PyTree[Array]:
     return jax.tree.map(jnp.asarray, tree)
 
 
-def to_torch(tree):
+def to_torch(tree: PyTree[np.ndarray]) -> PyTree[torch.Tensor]:
     return jax.tree.map(torch.from_numpy, tree)
 
 
-def call(model, inputs, key=jr.key(0), inference=True, **kwargs):
+def call(
+    model: eqx_geo.GeoTransolver,
+    inputs: dict[str, Any],
+    key: PRNGKeyArray = jr.key(0),
+    inference: bool = True,
+    **kwargs: Any,
+) -> Float[Array, "B N d_out"] | tuple[Float[Array, "B _ _"], ...]:
     return model(**inputs, key=key, inference=inference, **kwargs)
 
 
-def output_shapes(config, batch=BATCH):
+def output_shapes(
+    config: Config, batch: int = BATCH
+) -> tuple[int, ...] | tuple[tuple[int, ...], ...]:
     out_dims = as_tuple(config["out_dim"])
     shapes = tuple((batch, n, d) for n, d in zip(NUM_POINTS, out_dims))
     return shapes[0] if isinstance(config["out_dim"], int) else shapes
@@ -174,12 +192,19 @@ def output_shapes(config, batch=BATCH):
 # ---------------------------------------------------------------------------
 # Ball query
 # ---------------------------------------------------------------------------
-def make_clouds(num_points=31, num_queries=11, seed=0):
+def make_clouds(
+    num_points: int = 31, num_queries: int = 11, seed: int = 0
+) -> tuple[Float[np.ndarray, "B N 3"], Float[np.ndarray, "B Q 3"]]:
     rng = np.random.default_rng(seed)
     return rng.random((BATCH, num_points, 3)), rng.random((BATCH, num_queries, 3))
 
 
-def reference_radius_search(points, queries, radius, max_points):
+def reference_radius_search(
+    points: Float[np.ndarray, "B N 3"],
+    queries: Float[np.ndarray, "B Q 3"],
+    radius: float,
+    max_points: int,
+) -> tuple[Int[torch.Tensor, "B Q K"], Float[torch.Tensor, "B Q K 3"]]:
     return torch_radius_search(
         torch.from_numpy(points),
         torch.from_numpy(queries),
@@ -648,16 +673,18 @@ def test_slices_pool_a_weighted_mean():
     assert_close(projector(x), np.asarray(tokens))
 
 
-def is_orthogonal(w):
+def is_orthogonal(w: Float[np.ndarray | Array, "d_out d_in"]) -> bool:
     gram = w @ w.T if w.shape[0] <= w.shape[1] else w.T @ w
     return np.allclose(gram, np.eye(len(gram)), atol=1e-6)
 
 
-def assert_torch_default_init(layers):
+def assert_torch_default_init(
+    layers: list[tuple[np.ndarray | Array, np.ndarray | Array | None]],
+) -> None:
     """Weights and biases, given as `(weight, bias)`, are uniform within
     1 / sqrt(fan_in)."""
 
-    def check(values, tol):
+    def check(values: np.ndarray, tol: float) -> None:
         assert np.abs(values).max() <= 1 + 1e-6
         assert abs(values.std() - 1 / np.sqrt(3)) < tol
 
@@ -796,7 +823,7 @@ def test_call_validation():
 # JAX parameter path -> torch parameter name, where they differ: torch's `Mlp`
 # and `concat_project` are Sequentials that also hold the activations, and it
 # wraps the norm and the layer after it in Sequentials (`ln_mlp1`, `ln_mlp_out`).
-RENAMES = [
+RENAMES: Renames = [
     (r"\blayers\.(\d+)\b", lambda m: f"layers.{2 * int(m[1])}"),
     (r"^(blocks\.\d+)\.attn\b", r"\1.Attn"),
     (r"^(blocks\.\d+)\.ln_2\b", r"\1.ln_mlp1.0"),
@@ -807,7 +834,7 @@ RENAMES = [
 ]
 
 
-def make_torch_model(config, perturb=True):
+def make_torch_model(config: Config, perturb: bool = True) -> GeoTransolver:
     model = GeoTransolver(**config, use_te=False).double().eval()
     if perturb:
         perturb_(model)
@@ -819,7 +846,9 @@ def make_torch_model(config, perturb=True):
 
 
 @pytest.fixture(scope="module", params=list(CONFIGS))
-def model_pair(request):
+def model_pair(
+    request: pytest.FixtureRequest,
+) -> tuple[GeoTransolver, eqx_geo.GeoTransolver, dict[str, Any]]:
     """A reference model, an Equinox model carrying its weights, and inputs."""
     config = CONFIGS[request.param]
     torch.manual_seed(0)
@@ -1004,7 +1033,9 @@ def test_parity_without_the_context(model_pair):
 
 
 @pytest.fixture(scope="module", params=["context", "concat_project"])
-def attention_pair(request):
+def attention_pair(
+    request: pytest.FixtureRequest,
+) -> tuple[nn.Module, eqx_geo.GALE, torch.Tensor, torch.Tensor]:
     """The block-0 attention of each model (with the clamped temperatures), an
     input and a context."""
     config = CONFIGS[request.param]
@@ -1018,7 +1049,11 @@ def attention_pair(request):
     return torch_model.blocks[0].Attn, jax_model.blocks[0].attn, x, context
 
 
-def torch_attention_stages(attn, x, context):
+def torch_attention_stages(
+    attn: nn.Module,
+    x: Float[torch.Tensor, "B N C"],
+    context: Float[torch.Tensor, "B H S_c context_dim"],
+) -> tuple[torch.Tensor, ...]:
     """The reference `_gale_forward_impl` for one input, returning every stage."""
     x_mid, fx_mid = attn.project_input_onto_slices(x)
     weights, tokens = attn._compute_slices_from_projections(
