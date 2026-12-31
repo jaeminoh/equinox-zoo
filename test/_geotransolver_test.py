@@ -1,884 +1,75 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
-# SPDX-License-Identifier: Apache-2.0
-#
-# The PyTorch reference in the first half of this file is derived from NVIDIA
-# PhysicsNeMo, licensed under the Apache License, Version 2.0; you may obtain a
-# copy of the License at http://www.apache.org/licenses/LICENSE-2.0. It has
-# been modified as the docstring below describes. Its physics attention is in
-# turn modified from https://github.com/thuml/Transolver, Copyright (c) 2024
-# THUML @ Tsinghua University, MIT License.
 """
 GeoTransolver JAX test.
 
-The torch reference is GeoTransolver of https://github.com/NVIDIA/physicsnemo
-(commit 867625f), cut down to the code paths that `zoo/_geotransolver.py` ports.
-It is taken from `physicsnemo/models/geotransolver/{geotransolver,
-context_projector}.py` and `physicsnemo/nn/module/{gale, physics_attention,
-mlp_layers, ball_query}.py`, with the torch backend of
-`physicsnemo/nn/functional/neighbors/radius_search` for the ball query (the
-reference itself dispatches 3D points to its Warp backend, which selects other
-neighbors). Edits: the Transformer Engine, Transolver++ (`plus`),
-structured-grid, FLARE, concrete dropout, activation checkpointing,
-domain-parallel (`ShardTensor`), `time` and unbatched/unlimited radius-search
-branches are removed, with the arguments, imports, base classes and helpers
-that only they need; so are the `return_*` flags,
-`forward_with_geometry_features` and the detached geometry tokens that
-`build_context` returns for it, the input validation of `GeoTransolver` and
-`GALEBlock`, and `BQWarp`'s forward mapping and grid reshapes; `Mlp` keeps only
-its Linear/activation stack and stands in for `_TransolverMlp`, which only adds
-a key remap for old checkpoints; `get_activation` becomes a three-entry table;
-the PhysicsNeMo `Module` base class becomes `nn.Module`; the einops
-`rearrange`s are spelled out as reshapes; the docstrings are shortened and the
-code is ruff-formatted. Module and parameter names and the forward math are
-unchanged, which `test_reference_copy_matches_physicsnemo` checks, with the
-torch backend forced on the original, where PhysicsNeMo is installed.
+The reference of the parity tests is the GeoTransolver of the installed NVIDIA
+PhysicsNeMo (https://github.com/NVIDIA/physicsnemo). The `test` extra pins the
+release that they were checked against (`uv run --extra test pytest test/`).
+Without PhysicsNeMo these tests are skipped and the others, which need neither it
+nor PyTorch, still run.
+
+PhysicsNeMo searches the neighbors of 3D points with its Warp backend by default,
+which selects other neighbors than its torch backend, the one that
+`zoo/_geotransolver.py` ports. The tests force the torch backend.
 """
 
-import itertools
-from collections.abc import Sequence
+from __future__ import annotations
 
+import functools
+import importlib.util
+from collections.abc import Iterator
+from typing import Any
+import re
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import jax.random as jr
 import numpy as np
-import torch
-import torch.nn as nn
-
-ACT2FN = {"relu": nn.ReLU, "silu": nn.SiLU, "gelu": nn.GELU}
-
-
-# -----------------------
-# physicsnemo/nn/module/mlp_layers.py
-# -----------------------
-class Mlp(nn.Module):
-    def __init__(
-        self, in_features, hidden_features=None, out_features=None, act_layer=nn.GELU
-    ):
-        super().__init__()
-        out_features = out_features or in_features
-
-        if hidden_features is None:
-            hidden_features = [in_features]
-        elif isinstance(hidden_features, int):
-            hidden_features = [hidden_features]
-
-        if isinstance(act_layer, str):
-            act_layer = ACT2FN[act_layer.lower()]()
-        elif isinstance(act_layer, nn.Module):
-            pass
-        else:
-            act_layer = act_layer()
-
-        layers = []
-        dims = [in_features, *hidden_features, out_features]
-        n_layers = len(dims) - 1
-
-        for i, (in_dim, out_dim) in enumerate(itertools.pairwise(dims)):
-            is_last = i == n_layers - 1
-            layers.append(nn.Linear(in_dim, out_dim))
-            if not is_last:
-                layers.append(act_layer)
-
-        self.layers = nn.Sequential(*layers)
-
-    def forward(self, x):
-        return self.layers(x)
-
-
-# -----------------------
-# physicsnemo/nn/module/physics_attention.py
-# -----------------------
-def _project_input(x, project_x, heads, dim_head, project_fx):
-    """Project (B, N, C) through two learned layers to multi-head (B, N, H, D)."""
-    px = project_x(x).unflatten(-1, (heads, dim_head))
-    return px, project_fx(x).unflatten(-1, (heads, dim_head))
-
-
-def _compute_slices_from_projections(slice_projections, fx, temperature):
-    """Slice weights (B, N, H, S) and slice tokens (B, H, S, D)."""
-    # Standard Transolver uses global temperature
-    clamped_temp = torch.clamp(temperature, min=0.5, max=5.0).to(
-        slice_projections.dtype
-    )
-    slice_weights = nn.functional.softmax(
-        slice_projections / clamped_temp, dim=-1
-    )  # (B, N, H, S)
-
-    # Cast to the computation type (since the parameter is probably fp32)
-    slice_weights = slice_weights.to(slice_projections.dtype)
-
-    # Computing the slice tokens is a matmul followed by a normalization.
-    # It can, unfortunately, overflow in reduced precision, so normalize first:
-    slice_norm = slice_weights.sum(1) + 1e-2  # (B, H, S)
-    normed_weights = slice_weights / (slice_norm[:, None, :, :])
-
-    # Aggregate features: (B, N, H, S)^T @ (B, N, H, D) -> (B, H, S, D)
-    slice_token = torch.matmul(
-        normed_weights.permute(0, 2, 3, 1), fx.permute(0, 2, 1, 3)
-    )
-
-    # Return the original weights, not the normed weights:
-    return slice_weights, slice_token
-
-
-class PhysicsAttentionIrregularMesh(nn.Module):
-    """`PhysicsAttentionBase` and its irregular-mesh subclass, merged."""
-
-    def __init__(self, dim, heads=8, dim_head=64, dropout=0.0, slice_num=64):
-        super().__init__()
-        inner_dim = dim_head * heads
-        self.dim = dim
-        self.dim_head = dim_head
-        self.heads = heads
-        self.scale = dim_head**-0.5
-
-        self.softmax = nn.Softmax(dim=-1)
-        self.dropout = nn.Dropout(dropout)
-
-        # Learnable temperature parameter for slice weighting
-        self.temperature = nn.Parameter(torch.ones([1, 1, heads, 1]) * 0.5)
-
-        # Projection from head dimension to slice space
-        self.in_project_slice = nn.Linear(dim_head, slice_num)
-
-        # Initialize with orthogonal weights for better slice diversity
-        for l_i in [self.in_project_slice]:
-            torch.nn.init.orthogonal_(l_i.weight)
-
-        # QKV projection for slice attention
-        self.qkv_project = nn.Linear(dim_head, 3 * dim_head, bias=False)
-
-        # Output projection
-        self.out_linear = nn.Linear(inner_dim, dim)
-
-        self.out_dropout = nn.Dropout(dropout)
-
-        # Linear projections for irregular mesh data
-        self.in_project_x = nn.Linear(dim, inner_dim)
-        self.in_project_fx = nn.Linear(dim, inner_dim)
-
-    def project_input_onto_slices(self, x):
-        return _project_input(
-            x, self.in_project_x, self.heads, self.dim_head, self.in_project_fx
-        )
-
-    def _compute_slices_from_projections(self, slice_projections, fx):
-        return _compute_slices_from_projections(slice_projections, fx, self.temperature)
-
-    def _compute_slice_attention_sdpa(self, slice_tokens):
-        qkv = self.qkv_project(slice_tokens)
-        qkv = qkv.unflatten(-1, (3, self.dim_head))  # b h s (t d) -> b h s t d
-        q_slice_token, k_slice_token, v_slice_token = qkv.unbind(3)
-
-        # Apply scaled dot-product attention
-        out_slice_token = torch.nn.functional.scaled_dot_product_attention(
-            q_slice_token, k_slice_token, v_slice_token, is_causal=False
-        )
-        return out_slice_token
-
-    def _project_attention_outputs(self, out_slice_token, slice_weights):
-        # Weighted combination: (B, N, H, S) @ (B, H, S, D) -> (B, N, H, D)
-        out_x = torch.einsum("bths,bhsd->bthd", slice_weights, out_slice_token)
-
-        # Concatenate heads: (B, N, H, D) -> (B, N, C) where C = H*D
-        out_x = out_x.flatten(-2)
-
-        # Output projection with dropout
-        out_x = self.out_linear(out_x)
-        return self.out_dropout(out_x)
-
-
-# -----------------------
-# physicsnemo/nn/module/gale.py
-# -----------------------
-def _mix_self_and_cross(
-    self_attn, cross_attn, mode, state_mixing=None, concat_project=None
-):
-    match mode:
-        case "weighted":
-            w = torch.sigmoid(state_mixing)
-            return w * self_attn + (1 - w) * cross_attn
-        case "concat_project":
-            return concat_project(torch.cat([self_attn, cross_attn], dim=-1))
-        case _:
-            raise ValueError(f"Invalid state_mixing_mode: {mode!r}")
-
-
-def _gale_compute_slice_attention_cross(module, slice_tokens, context):
-    q_input = torch.cat(slice_tokens, dim=-2)
-
-    q = module.cross_q(q_input)
-    k = module.cross_k(context)
-    v = module.cross_v(context)
-    cross_attention = torch.nn.functional.scaled_dot_product_attention(
-        q, k, v, is_causal=False
-    )
-    cross_attention = torch.split(cross_attention, slice_tokens[0].shape[-2], dim=-2)
-    return list(cross_attention)
-
-
-def _gale_forward_impl(module, x, context):
-    if len(x) == 0:
-        raise ValueError("Expected non-empty tuple of input tensors")
-    for i, tensor in enumerate(x):
-        if tensor.ndim != 3:
-            raise ValueError(
-                f"Expected 3D input tensor (B, N, C) at index {i}, "
-                f"got {tensor.ndim}D tensor with shape {tuple(tensor.shape)}"
-            )
-    x_mid, fx_mid = zip(*[module.project_input_onto_slices(_x) for _x in x])
-    slice_projections = [module.in_project_slice(_x_mid) for _x_mid in x_mid]
-    slice_weights, slice_tokens = zip(
-        *[
-            module._compute_slices_from_projections(proj, _fx_mid)
-            for proj, _fx_mid in zip(slice_projections, fx_mid)
-        ]
-    )
-    self_slice_token = [
-        module._compute_slice_attention_sdpa(_slice_token)
-        for _slice_token in slice_tokens
-    ]
-    if context is not None:
-        cross_slice_token = [
-            module.compute_slice_attention_cross([_slice_token], context)[0]
-            for _slice_token in slice_tokens
-        ]
-        out_slice_token = [
-            _mix_self_and_cross(
-                sst,
-                cst,
-                module.state_mixing_mode,
-                state_mixing=getattr(module, "state_mixing", None),
-                concat_project=getattr(module, "concat_project", None),
-            )
-            for sst, cst in zip(self_slice_token, cross_slice_token)
-        ]
-    else:
-        # Use only self-attention when no context is provided
-        out_slice_token = self_slice_token
-    outputs = [
-        module._project_attention_outputs(ost, sw)
-        for ost, sw in zip(out_slice_token, slice_weights)
-    ]
-    return outputs
-
-
-class GALE(PhysicsAttentionIrregularMesh):
-    def __init__(
-        self,
-        dim,
-        heads=8,
-        dim_head=64,
-        dropout=0.0,
-        slice_num=64,
-        context_dim=0,
-        state_mixing_mode="weighted",
-    ):
-        super().__init__(dim, heads, dim_head, dropout, slice_num)
-        _gale_cross_init(self, dim_head, context_dim, state_mixing_mode)
-
-    def compute_slice_attention_cross(self, slice_tokens, context):
-        return _gale_compute_slice_attention_cross(self, slice_tokens, context)
-
-    def forward(self, x, context=None):
-        return _gale_forward_impl(self, x, context)
-
-
-def _gale_cross_init(self, dim_head, context_dim, state_mixing_mode="weighted"):
-    self.cross_q = nn.Linear(dim_head, dim_head)
-    self.cross_k = nn.Linear(context_dim, dim_head)
-    self.cross_v = nn.Linear(context_dim, dim_head)
-
-    self.state_mixing_mode = state_mixing_mode
-
-    match state_mixing_mode:
-        case "weighted":
-            # Learnable mixing weight between self and cross attention
-            # Initialize near 0.0 since sigmoid(0) = 0.5, giving balanced initial mixing
-            self.state_mixing = nn.Parameter(torch.tensor(0.0))
-        case "concat_project":
-            # Concatenate self and cross attention and project back to dim_head
-            self.concat_project = nn.Sequential(
-                nn.Linear(2 * dim_head, dim_head),
-                nn.GELU(),
-            )
-        case _:
-            raise ValueError(
-                f"Invalid state_mixing_mode: {state_mixing_mode!r}. "
-                f"Expected 'weighted' or 'concat_project'."
-            )
-
-
-class GALEBlock(nn.Module):
-    def __init__(
-        self,
-        num_heads,
-        hidden_dim,
-        dropout,
-        act="gelu",
-        mlp_ratio=4,
-        last_layer=False,
-        out_dim=1,
-        slice_num=32,
-        context_dim=0,
-        state_mixing_mode="weighted",
-    ):
-        super().__init__()
-
-        self.last_layer = last_layer
-
-        # Layer normalization before attention
-        self.ln_1 = nn.LayerNorm(hidden_dim)
-
-        dim_head = hidden_dim // num_heads
-        self.Attn = GALE(
-            hidden_dim,
-            heads=num_heads,
-            dim_head=dim_head,
-            dropout=dropout,
-            slice_num=slice_num,
-            context_dim=context_dim,
-            state_mixing_mode=state_mixing_mode,
-        )
-
-        # Feed-forward network with layer normalization
-        self.ln_mlp1 = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            Mlp(
-                in_features=hidden_dim,
-                hidden_features=hidden_dim * mlp_ratio,
-                out_features=hidden_dim,
-                act_layer=act,
-            ),
-        )
-
-    def forward(self, fx, global_context):
-        # Apply pre-normalization to all inputs
-        normed_inputs = [self.ln_1(_fx) for _fx in fx]
-
-        # Apply GALE attention with cross-attention to global context
-        attn = self.Attn(tuple(normed_inputs), global_context)
-
-        # Residual connection after attention
-        fx_out = [attn[i] + fx[i] for i in range(len(fx))]
-
-        # Feed-forward network with residual connection
-        fx_out = [self.ln_mlp1(_fx) + _fx for _fx in fx_out]
-
-        return fx_out
-
-
-# -----------------------
-# physicsnemo/nn/functional/neighbors/radius_search/_torch_impl.py
-# -----------------------
-def radius_search(points, queries, radius, max_points, return_points=True):
-    """Batched `radius_search_impl` with `max_points` set, returning the points."""
-    B = points.shape[0]
-
-    # Deterministic output: fully batched via cdist + topk
-    # dists: (B, N, Q)
-    dists = torch.cdist(
-        points, queries, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
-    )
-
-    # topk along dim=1 (points dim): (B, k, Q)
-    k = min(max_points, dists.shape[1])
-    values, indices = torch.topk(dists, k=k, dim=1, largest=False)
-
-    # Filter to within radius: (B, k, Q)
-    selection = values <= radius
-
-    # Pad to (B, max_points, Q) if there are fewer points than max_points.
-    # Padded slots are never selected, whatever the radius.
-    if k < max_points:
-        pad = (0, 0, 0, max_points - k)
-        values = torch.nn.functional.pad(values, pad, value=0.0)
-        indices = torch.nn.functional.pad(indices, pad, value=0)
-        selection = torch.nn.functional.pad(selection, pad, value=False)
-
-    selected_indices = torch.where(selection, indices, 0)
-    # Transpose to (B, Q, max_points)
-    selected_indices = selected_indices.permute(0, 2, 1)
-
-    # Gather points for each (batch, query, neighbor) triple
-    # selection: (B, max_points, Q), indices: (B, max_points, Q)
-    safe_locs = torch.where(selection)
-    batch_loc, mp_loc, query_loc = safe_locs
-    input_point_locs = indices[batch_loc, mp_loc, query_loc]
-    selected_points = points[batch_loc, input_point_locs]
-    output_points = torch.zeros(
-        B,
-        queries.shape[1],
-        max_points,
-        points.shape[-1],
-        device=queries.device,
-        dtype=points.dtype,
-    )
-    output_points[batch_loc, query_loc, mp_loc] = selected_points
-
-    return selected_indices, output_points
-
-
-# -----------------------
-# physicsnemo/nn/module/ball_query.py
-# -----------------------
-class BQWarp(nn.Module):
-    def __init__(self, radius=0.25, neighbors_in_radius=10):
-        super().__init__()
-
-        self.radius = radius
-        self.neighbors_in_radius = neighbors_in_radius
-
-    def forward(self, x, p_grid):
-        """Reverse mapping: find the `x` points near the `p_grid` points."""
-        if p_grid.shape[-1] != x.shape[-1] or x.shape[-1] != 3:
-            raise ValueError("The last dimension of p_grid and x must be 3")
-
-        mapping, outputs = radius_search(
-            x,
-            p_grid,
-            self.radius,
-            self.neighbors_in_radius,
-            return_points=True,
-        )
-
-        return mapping, outputs
-
-
-# -----------------------
-# physicsnemo/models/geotransolver/context_projector.py
-# -----------------------
-class ContextProjector(nn.Module):
-    def __init__(self, dim, heads=8, dim_head=64, dropout=0.0, slice_num=64):
-        super().__init__()
-        inner_dim = dim_head * heads
-        self.dim_head = dim_head
-        self.heads = heads
-        self.scale = dim_head**-0.5
-
-        # Input projection layers for query and key
-        self.in_project_x = nn.Linear(dim, inner_dim)
-        self.in_project_fx = nn.Linear(dim, inner_dim)
-
-        # Attention components
-        self.softmax = nn.Softmax(dim=-1)
-
-        self.in_project_slice = nn.Linear(dim_head, slice_num)
-        self.temperature = nn.Parameter(torch.ones([1, 1, heads, 1]) * 0.5)
-
-    def project_input_onto_slices(self, x):
-        return _project_input(
-            x, self.in_project_x, self.heads, self.dim_head, self.in_project_fx
-        )
-
-    def forward(self, x):
-        if x.ndim != 3:
-            raise ValueError(
-                f"Expected 3D input tensor (B, N, C), "
-                f"got {x.ndim}D tensor with shape {tuple(x.shape)}"
-            )
-
-        # Project inputs onto learned latent spaces
-        projected_x, feature_projection = self.project_input_onto_slices(x)
-
-        # Project latent representations onto physical state slices: (B, N, H, D) -> (B, N, H, S)
-        slice_projections = self.in_project_slice(projected_x)
-
-        # Compute weighted aggregation of features into slice tokens
-        _, slice_tokens = _compute_slices_from_projections(
-            slice_projections, feature_projection, self.temperature
-        )
-
-        return slice_tokens
-
-
-class GeometricFeatureProcessor(nn.Module):
-    def __init__(self, radius, neighbors_in_radius, feature_dim, hidden_dim):
-        super().__init__()
-
-        # Ball query for neighbor search within radius
-        self.bq_warp = BQWarp(radius=radius, neighbors_in_radius=neighbors_in_radius)
-
-        # MLP to process flattened neighbor features
-        self.mlp = Mlp(
-            in_features=feature_dim * neighbors_in_radius,
-            hidden_features=[hidden_dim, hidden_dim // 2],
-            out_features=hidden_dim,
-            act_layer=nn.GELU,
-        )
-
-    def forward(self, query_points, key_features):
-        # Query neighbors within radius: (B, N, K, C)
-        _, neighbors = self.bq_warp(query_points, key_features)
-
-        # Flatten neighbor features for MLP: (B, N, K, C) -> (B, N, K*C)
-        neighbors_flat = neighbors.flatten(-2)
-
-        # Process through MLP with tanh activation for bounded output
-        return torch.nn.functional.tanh(self.mlp(neighbors_flat))
-
-
-class MultiScaleFeatureExtractor(nn.Module):
-    def __init__(
-        self,
-        geometry_dim,
-        radii,
-        neighbors_in_radius,
-        hidden_dim,
-        n_head,
-        dim_head,
-        dropout=0.0,
-        slice_num=64,
-    ):
-        super().__init__()
-        self.num_scales = len(radii)
-
-        # One processor per scale for geometric feature extraction
-        self.processors = nn.ModuleList(
-            [
-                GeometricFeatureProcessor(
-                    radii[i], neighbors_in_radius[i], geometry_dim, hidden_dim
-                )
-                for i in range(self.num_scales)
-            ]
-        )
-
-        # One tokenizer per scale for projecting to context space
-        self.tokenizers = nn.ModuleList(
-            [
-                ContextProjector(hidden_dim, n_head, dim_head, dropout, slice_num)
-                for _ in range(self.num_scales)
-            ]
-        )
-
-    def extract_context_features(self, spatial_coords, geometry):
-        return [
-            tokenizer(processor(spatial_coords, geometry))
-            for processor, tokenizer in zip(self.processors, self.tokenizers)
-        ]
-
-    def extract_local_features(self, spatial_coords, geometry):
-        return torch.cat(
-            [processor(geometry, spatial_coords) for processor in self.processors],
-            dim=-1,
-        )
-
-
-class GlobalContextBuilder(nn.Module):
-    def __init__(
-        self,
-        functional_dims,
-        geometry_dim=None,
-        global_dim=None,
-        radii=None,
-        neighbors_in_radius=None,
-        n_hidden_local=32,
-        n_hidden=256,
-        n_head=8,
-        dropout=0.0,
-        slice_num=32,
-        include_local_features=False,
-    ):
-        super().__init__()
-
-        # Set defaults for mutable arguments
-        if radii is None:
-            radii = [0.05, 0.25]
-        if neighbors_in_radius is None:
-            neighbors_in_radius = [8, 32]
-
-        dim_head = n_hidden // n_head
-        context_dim = 0
-
-        use_local_bq = geometry_dim is not None and include_local_features
-
-        # Multi-scale extractors for local features (one per functional dim)
-        if use_local_bq:
-            self.local_extractors = nn.ModuleList(
-                [
-                    MultiScaleFeatureExtractor(
-                        geometry_dim,
-                        radii,
-                        neighbors_in_radius,
-                        n_hidden_local,
-                        n_head,
-                        dim_head,
-                        dropout,
-                        slice_num,
-                    )
-                    for _ in functional_dims
-                ]
-            )
-            context_dim += dim_head * len(radii) * len(functional_dims)
-        else:
-            self.local_extractors = None
-
-        # Geometry tokenizer for global geometry context
-        if geometry_dim is not None:
-            self.geometry_tokenizer = ContextProjector(
-                geometry_dim, n_head, dim_head, dropout, slice_num
-            )
-            context_dim += dim_head
-        else:
-            self.geometry_tokenizer = None
-
-        # Global embedding tokenizer
-        if global_dim is not None:
-            self.global_tokenizer = ContextProjector(
-                global_dim, n_head, dim_head, dropout, slice_num
-            )
-            context_dim += dim_head
-        else:
-            self.global_tokenizer = None
-
-        self._context_dim = context_dim
-
-    def get_context_dim(self):
-        return self._context_dim
-
-    def build_context(
-        self, local_embeddings, local_positions, geometry=None, global_embedding=None
-    ):
-        if len(local_embeddings) == 0:
-            raise ValueError("Expected non-empty tuple of local embeddings")
-        for i, emb in enumerate(local_embeddings):
-            if emb.ndim != 3:
-                raise ValueError(
-                    f"Expected 3D local_embedding tensor (B, N, C) at index {i}, "
-                    f"got {emb.ndim}D tensor with shape {tuple(emb.shape)}"
-                )
-
-        context_parts = []
-        local_features = None
-
-        if local_positions is None and self.local_extractors is not None:
-            raise ValueError(
-                "Local positions are required if local features are enabled."
-            )
-
-        # Extract multi-scale features if enabled
-        if self.local_extractors is not None and geometry is not None:
-            local_features = []
-            for i, embedding in enumerate(local_embeddings):
-                spatial_coords = local_positions[i]  # Extract coordinates
-
-                # Get tokenized context features from multi-scale extractor
-                context_feats = self.local_extractors[i].extract_context_features(
-                    spatial_coords, geometry
-                )
-                context_parts.extend(context_feats)
-
-                # Get concatenated local features for skip connection
-                local_feats = self.local_extractors[i].extract_local_features(
-                    spatial_coords, geometry
-                )
-                local_features.append(local_feats)
-
-        # Tokenize geometry features
-        if self.geometry_tokenizer is not None and geometry is not None:
-            context_parts.append(self.geometry_tokenizer(geometry))
-
-        # Tokenize global embedding
-        if self.global_tokenizer is not None and global_embedding is not None:
-            context_parts.append(self.global_tokenizer(global_embedding))
-
-        # Concatenate all context features along the last dimension
-        context = torch.cat(context_parts, dim=-1) if context_parts else None
-
-        return context, local_features
-
-
-# -----------------------
-# physicsnemo/models/geotransolver/geotransolver.py
-# -----------------------
-def _normalize_dim(x):
-    # Accept int as scalar
-    if isinstance(x, int):
-        return (x,)
-    # Accept any non-string sequence of ints
-    if isinstance(x, Sequence) and not isinstance(x, (str, bytes)):
-        return tuple(int(v) for v in x)
-    raise TypeError(f"Invalid dim specifier {x!r}")
-
-
-def _normalize_tensor(x):
-    # Accept single tensor
-    if isinstance(x, torch.Tensor):
-        return (x,)
-    if isinstance(x, Sequence):
-        return tuple(x)
-    raise TypeError("Invalid tensor structure")
-
-
-class GeoTransolver(nn.Module):
-    def __init__(
-        self,
-        functional_dim,
-        out_dim,
-        geometry_dim=None,
-        global_dim=None,
-        n_layers=4,
-        n_hidden=256,
-        dropout=0.0,
-        n_head=8,
-        act="gelu",
-        mlp_ratio=4,
-        slice_num=32,
-        include_local_features=False,
-        radii=None,
-        neighbors_in_radius=None,
-        n_hidden_local=32,
-        state_mixing_mode="weighted",
-    ):
-        super().__init__()
-
-        # Set defaults for mutable arguments
-        if radii is None:
-            radii = [0.05, 0.25]
-        if neighbors_in_radius is None:
-            neighbors_in_radius = [8, 32]
-
-        self.include_local_features = include_local_features
-
-        # Validate head dimension compatibility
-        if n_head <= 0:
-            raise ValueError(f"GeoTransolver requires n_head > 0, got {n_head}")
-        if n_hidden % n_head != 0:
-            raise ValueError(
-                f"GeoTransolver requires n_hidden % n_head == 0, "
-                f"got n_hidden={n_hidden}, n_head={n_head}"
-            )
-
-        # Normalize dimension specifications to tuples
-        functional_dims = _normalize_dim(functional_dim)
-        out_dims = _normalize_dim(out_dim)
-
-        # Store radii for hidden dimension calculation
-        self.radii = radii if self.include_local_features else []
-
-        # Initialize the context builder - handles all context construction
-        self.context_builder = GlobalContextBuilder(
-            functional_dims=functional_dims,
-            geometry_dim=geometry_dim,
-            global_dim=global_dim,
-            radii=radii,
-            neighbors_in_radius=neighbors_in_radius,
-            n_hidden_local=n_hidden_local,
-            n_hidden=n_hidden,
-            n_head=n_head,
-            dropout=dropout,
-            slice_num=slice_num,
-            include_local_features=self.include_local_features,
-        )
-        context_dim = self.context_builder.get_context_dim()
-
-        # Validate dimension tuple lengths match
-        if len(functional_dims) != len(out_dims):
-            raise ValueError(
-                f"functional_dim and out_dim must be the same length, "
-                f"but instead got {len(functional_dims)} and {len(out_dims)}"
-            )
-
-        # Input projection MLPs - one per input type
-        self.preprocess = nn.ModuleList(
-            [
-                Mlp(
-                    in_features=f,
-                    hidden_features=n_hidden * 2,
-                    out_features=n_hidden,
-                    act_layer=act,
-                )
-                for f in functional_dims
-            ]
-        )
-
-        self.n_hidden = n_hidden
-
-        # Compute effective hidden dimension including local features
-        effective_hidden = (
-            n_hidden + n_hidden_local * len(self.radii)
-            if self.include_local_features
-            else n_hidden
-        )
-
-        self.blocks = nn.ModuleList(
-            [
-                GALEBlock(
-                    num_heads=n_head,
-                    hidden_dim=effective_hidden,
-                    dropout=dropout,
-                    act=act,
-                    mlp_ratio=mlp_ratio,
-                    slice_num=slice_num,
-                    last_layer=(layer_idx == n_layers - 1),
-                    context_dim=context_dim,
-                    state_mixing_mode=state_mixing_mode,
-                )
-                for layer_idx in range(n_layers)
-            ]
-        )
-
-        # Output projection layers - one per output type
-        self.ln_mlp_out = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.LayerNorm(effective_hidden),
-                    nn.Linear(effective_hidden, o),
-                )
-                for o in out_dims
-            ]
-        )
-
-    def forward(
-        self,
-        local_embedding,
-        local_positions=None,
-        global_embedding=None,
-        geometry=None,
-    ):
-        # Track whether input was a single tensor for output format
-        single_input = isinstance(local_embedding, torch.Tensor)
-
-        # Normalize inputs to tuple format
-        local_embedding = _normalize_tensor(local_embedding)
-        if local_positions is not None:
-            local_positions = _normalize_tensor(local_positions)
-
-        embedding_states, local_embedding_bq = self.context_builder.build_context(
-            local_embedding, local_positions, geometry, global_embedding
-        )
-
-        # Project inputs to hidden dimension: (B, N, C) -> (B, N, n_hidden)
-        x = [self.preprocess[i](le) for i, le in enumerate(local_embedding)]
-
-        if self.include_local_features and local_embedding_bq is not None:
-            x = [
-                torch.cat([x[i], local_embedding_bq[i]], dim=-1) for i in range(len(x))
-            ]
-        for block in self.blocks:
-            x = block(tuple(x), embedding_states)
-
-        x = [self.ln_mlp_out[i](value) for i, value in enumerate(x)]
-
-        # Return same format as input (single tensor or tuple)
-        return x[0] if single_input else tuple(x)
-
-
-# ---------------------------------------------------------------------------
-# JAX side
-# ---------------------------------------------------------------------------
-import functools  # noqa: E402
-import re  # noqa: E402
-
-import jax  # noqa: E402
+import pytest
+from _parity import (
+    Renames,
+    assert_close,
+    from_torch,
+    linears,
+    param_names,
+    perturb_,
+    t2j,
+    torch_name,
+)
+from jaxtyping import Array, Float, Int, PRNGKeyArray, PyTree
+
+from zoo import _geotransolver as eqx_geo
 
 # The parity tests compare against float64 PyTorch, so roundoff cannot hide a
 # structural mismatch. Must be set before any array is created.
 jax.config.update("jax_enable_x64", True)
 
-import equinox as eqx  # noqa: E402
-import jax.numpy as jnp  # noqa: E402
-import jax.random as jr  # noqa: E402
-import pytest  # noqa: E402
+# Only a missing PhysicsNeMo skips the parity tests; a broken one, or one that
+# has moved what they use, is an error.
+HAS_PHYSICSNEMO = importlib.util.find_spec("physicsnemo") is not None
+if HAS_PHYSICSNEMO:
+    import torch
+    import torch.nn as nn
+    from physicsnemo.models.geotransolver import GeoTransolver
+    from physicsnemo.nn.functional import radius_search
+    from physicsnemo.nn.module import ball_query as reference_ball_query
+    from physicsnemo.nn.module.gale import _mix_self_and_cross
 
-from zoo import _geotransolver as eqx_geo  # noqa: E402
+    torch_radius_search = functools.partial(radius_search, implementation="torch")
+
+needs_physicsnemo = pytest.mark.skipif(
+    not HAS_PHYSICSNEMO, reason="the reference, PhysicsNeMo, is not installed"
+)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def torch_backend_of_the_ball_query() -> Iterator[None]:
+    """Make the reference models search with the torch backend."""
+    with pytest.MonkeyPatch.context() as patch:
+        if HAS_PHYSICSNEMO:
+            patch.setattr(reference_ball_query, "radius_search", torch_radius_search)
+        yield
+
 
 # The reference builds its unused cross-attention layers with zero input
 # features when it has no context.
@@ -892,7 +83,7 @@ NUM_GEOMETRY, NUM_GLOBAL = 19, 2
 GLOBAL_DIM = 3
 BOX = 1.5  # the points live in [0, BOX]^3
 
-TOL = 1e-10
+Config = dict[str, Any]
 
 BASE = dict(
     functional_dim=5,
@@ -935,23 +126,29 @@ JAX_ARGUMENT_NAMES = {
 }
 
 
-def make_jax_model(config, key, **kwargs):
+def make_jax_model(
+    config: Config, key: PRNGKeyArray, **kwargs: Any
+) -> eqx_geo.GeoTransolver:
     config = {JAX_ARGUMENT_NAMES.get(k, k): v for k, v in config.items()}
     return eqx_geo.GeoTransolver(**config, key=key, **kwargs)
 
 
-def make_inputs(config, seed=1, batch=BATCH):
-    """The forward arguments of `config`'s model, as float64 torch tensors."""
-    gen = torch.Generator().manual_seed(seed)
+def as_tuple(x: Any) -> tuple:
+    return x if isinstance(x, tuple) else (x,)
 
-    def normal(*shape):
-        return torch.randn(batch, *shape, generator=gen, dtype=torch.float64)
 
-    def cloud(n):
-        return BOX * torch.rand(batch, n, 3, generator=gen, dtype=torch.float64)
+def make_inputs(config: Config, seed: int = 1, batch: int = BATCH) -> dict[str, Any]:
+    """The forward arguments of `config`'s model, as float64 NumPy arrays."""
+    rng = np.random.default_rng(seed)
+
+    def normal(*shape: int) -> np.ndarray:
+        return rng.standard_normal((batch, *shape))
+
+    def cloud(n: int) -> Float[np.ndarray, "batch n 3"]:
+        return BOX * rng.random((batch, n, 3))
 
     single = isinstance(config["functional_dim"], int)
-    dims = _normalize_dim(config["functional_dim"])
+    dims = as_tuple(config["functional_dim"])
     embeddings = tuple(normal(n, d) for n, d in zip(NUM_POINTS, dims))
     inputs = {"local_embedding": embeddings[0] if single else embeddings}
     if config.get("include_local_features"):
@@ -966,28 +163,28 @@ def make_inputs(config, seed=1, batch=BATCH):
     return inputs
 
 
-def t2j(x):
-    return jnp.asarray(x.detach().numpy(), dtype=jnp.float64)
+def to_jax(tree: PyTree[np.ndarray]) -> PyTree[Array]:
+    return jax.tree.map(jnp.asarray, tree)
 
 
-def to_jax(inputs):
-    return jax.tree.map(t2j, inputs)
+def to_torch(tree: PyTree[np.ndarray]) -> PyTree[torch.Tensor]:
+    return jax.tree.map(torch.from_numpy, tree)
 
 
-def assert_close(got, expected, tol=TOL):
-    got = np.asarray(got)
-    expected = expected.detach().numpy() if torch.is_tensor(expected) else expected
-    assert got.shape == expected.shape
-    scale = max(1.0, np.abs(expected).max())
-    assert np.abs(got - expected).max() <= tol * scale
-
-
-def call(model, inputs, key=jr.key(0), inference=True, **kwargs):
+def call(
+    model: eqx_geo.GeoTransolver,
+    inputs: dict[str, Any],
+    key: PRNGKeyArray = jr.key(0),
+    inference: bool = True,
+    **kwargs: Any,
+) -> Float[Array, "B N d_out"] | tuple[Float[Array, "B _ _"], ...]:
     return model(**inputs, key=key, inference=inference, **kwargs)
 
 
-def output_shapes(config, batch=BATCH):
-    out_dims = _normalize_dim(config["out_dim"])
+def output_shapes(
+    config: Config, batch: int = BATCH
+) -> tuple[int, ...] | tuple[tuple[int, ...], ...]:
+    out_dims = as_tuple(config["out_dim"])
     shapes = tuple((batch, n, d) for n, d in zip(NUM_POINTS, out_dims))
     return shapes[0] if isinstance(config["out_dim"], int) else shapes
 
@@ -995,13 +192,29 @@ def output_shapes(config, batch=BATCH):
 # ---------------------------------------------------------------------------
 # Ball query
 # ---------------------------------------------------------------------------
-def make_clouds(num_points=31, num_queries=11, seed=0):
-    gen = torch.Generator().manual_seed(seed)
-    points = torch.rand(BATCH, num_points, 3, generator=gen, dtype=torch.float64)
-    queries = torch.rand(BATCH, num_queries, 3, generator=gen, dtype=torch.float64)
-    return points, queries
+def make_clouds(
+    num_points: int = 31, num_queries: int = 11, seed: int = 0
+) -> tuple[Float[np.ndarray, "B N 3"], Float[np.ndarray, "B Q 3"]]:
+    rng = np.random.default_rng(seed)
+    return rng.random((BATCH, num_points, 3)), rng.random((BATCH, num_queries, 3))
 
 
+def reference_radius_search(
+    points: Float[np.ndarray, "B N 3"],
+    queries: Float[np.ndarray, "B Q 3"],
+    radius: float,
+    max_points: int,
+) -> tuple[Int[torch.Tensor, "B Q K"], Float[torch.Tensor, "B Q K 3"]]:
+    return torch_radius_search(
+        torch.from_numpy(points),
+        torch.from_numpy(queries),
+        radius,
+        max_points,
+        return_points=True,
+    )
+
+
+@needs_physicsnemo
 @pytest.mark.parametrize(
     "radius, max_points",
     [(0.3, 5), (0.3, 40), (0.05, 5), (10.0, 5), (10.0, 31), (10.0, 40)],
@@ -1011,22 +224,27 @@ def test_parity_ball_query(radius, max_points):
     points."""
     points, queries = make_clouds()
 
-    index_t, neighbors_t = radius_search(points, queries, radius, max_points)
-    index, neighbors = eqx_geo.ball_query(t2j(points), t2j(queries), radius, max_points)
+    index_t, neighbors_t = reference_radius_search(points, queries, radius, max_points)
+    index, neighbors = eqx_geo.ball_query(
+        jnp.asarray(points), jnp.asarray(queries), radius, max_points
+    )
 
     assert index.shape == (BATCH, queries.shape[1], max_points)
     assert np.array_equal(np.asarray(index), index_t.numpy())
     assert_close(neighbors, neighbors_t)
 
 
+@needs_physicsnemo
 def test_parity_ball_query_includes_the_boundary():
     """A point at exactly the radius is a neighbor."""
-    queries = torch.zeros(1, 1, 3, dtype=torch.float64)
-    points = torch.zeros(1, 4, 3, dtype=torch.float64)
-    points[0, :, 0] = torch.tensor([0.75, 0.5, 1.0, 0.25])
+    queries = np.zeros((1, 1, 3))
+    points = np.zeros((1, 4, 3))
+    points[0, :, 0] = [0.75, 0.5, 1.0, 0.25]
 
-    index_t, neighbors_t = radius_search(points, queries, 0.5, 3)
-    index, neighbors = eqx_geo.ball_query(t2j(points), t2j(queries), 0.5, 3)
+    index_t, neighbors_t = reference_radius_search(points, queries, 0.5, 3)
+    index, neighbors = eqx_geo.ball_query(
+        jnp.asarray(points), jnp.asarray(queries), 0.5, 3
+    )
 
     assert index_t.tolist() == [[[3, 1, 0]]]
     assert np.array_equal(np.asarray(index), index_t.numpy())
@@ -1034,7 +252,7 @@ def test_parity_ball_query_includes_the_boundary():
 
 
 def test_ball_query_keeps_the_nearest_points_in_the_radius():
-    points, queries = (t2j(c) for c in make_clouds())
+    points, queries = to_jax(make_clouds())
     radius, max_points = 0.3, 5
 
     index, neighbors = eqx_geo.ball_query(points, queries, radius, max_points)
@@ -1051,7 +269,7 @@ def test_ball_query_keeps_the_nearest_points_in_the_radius():
 
 
 def test_ball_query_is_independent_of_the_batching():
-    points, queries = (t2j(c) for c in make_clouds())
+    points, queries = to_jax(make_clouds())
     query = functools.partial(eqx_geo.ball_query, points, queries, 0.3, 5)
 
     index, neighbors = query()
@@ -1069,7 +287,7 @@ def test_ball_query_is_independent_of_the_batching():
 
 
 def test_ball_query_gradient_reaches_only_the_gathered_points():
-    points, queries = (t2j(c) for c in make_clouds())
+    points, queries = to_jax(make_clouds())
 
     def total(points, queries):
         return jnp.sum(eqx_geo.ball_query(points, queries, 0.3, 5)[1])
@@ -1419,19 +637,14 @@ def test_slicing_temperature_is_clamped():
 
 def test_clamp_passes_the_gradient_on_its_bounds():
     """Gradient 1 on the closed interval, as `torch.clamp` up to PyTorch 2.13;
-    since 2.14 it is 0 on the two bounds, so only the rest is compared."""
-    values = [0.2, 0.5, 1.0, 5.0, 7.0]
-    x = torch.tensor(values, dtype=torch.float64, requires_grad=True)
-    clamped_t = torch.clamp(x, min=0.5, max=5.0)
-    clamped_t.sum().backward()
+    since 2.14 it is 0 on the two bounds."""
+    values = jnp.array([0.2, 0.5, 1.0, 5.0, 7.0])
 
-    clamped = eqx_geo._clamp(jnp.array(values), 0.5, 5.0)
-    grad = jax.grad(lambda v: eqx_geo._clamp(v, 0.5, 5.0).sum())(jnp.array(values))
+    clamped = eqx_geo._clamp(values, 0.5, 5.0)
+    grad = jax.grad(lambda v: eqx_geo._clamp(v, 0.5, 5.0).sum())(values)
 
-    assert np.array_equal(np.asarray(clamped), clamped_t.detach().numpy())
+    assert np.array_equal(np.asarray(clamped), [0.5, 0.5, 1.0, 5.0, 5.0])
     assert np.array_equal(np.asarray(grad), [0.0, 1.0, 1.0, 1.0, 0.0])
-    off_bounds = [0, 2, 4]
-    assert np.array_equal(np.asarray(grad)[off_bounds], x.grad.numpy()[off_bounds])
 
 
 def test_slices_pool_a_weighted_mean():
@@ -1460,78 +673,50 @@ def test_slices_pool_a_weighted_mean():
     assert_close(projector(x), np.asarray(tokens))
 
 
-def _is_linear(x):
-    return isinstance(x, eqx.nn.Linear)
+def is_orthogonal(w: Float[np.ndarray | Array, "d_out d_in"]) -> bool:
+    gram = w @ w.T if w.shape[0] <= w.shape[1] else w.T @ w
+    return np.allclose(gram, np.eye(len(gram)), atol=1e-6)
 
 
-def _linears(model):
-    return [x for x in jax.tree.leaves(model, is_leaf=_is_linear) if _is_linear(x)]
+def assert_torch_default_init(
+    layers: list[tuple[np.ndarray | Array, np.ndarray | Array | None]],
+) -> None:
+    """Weights and biases, given as `(weight, bias)`, are uniform within
+    1 / sqrt(fan_in)."""
+
+    def check(values: np.ndarray, tol: float) -> None:
+        assert np.abs(values).max() <= 1 + 1e-6
+        assert abs(values.std() - 1 / np.sqrt(3)) < tol
+
+    # In units of the bound of their layer.
+    weights = [np.ravel(w) * np.sqrt(w.shape[1]) for w, _ in layers]
+    biases = [b * np.sqrt(w.shape[1]) for w, b in layers if b is not None]
+    check(np.concatenate(weights), 0.02)
+    check(np.concatenate(biases), 0.02)
+    for w in weights:
+        check(w, 0.15)
 
 
-def test_init_matches_reference_scheme():
-    """The reference keeps torch's default init, uniform within 1 / sqrt(fan_in)
-    for weights and biases, which is also Equinox's; only the slice projections
-    of the GALE layers are orthogonal."""
-    config = CONFIGS["local"]
-    torch.manual_seed(0)
-    torch_model = GeoTransolver(**config)
-    model = make_jax_model(config, jr.key(0))
+def test_init():
+    """Torch's default init, which is also Equinox's, but for the orthogonal
+    slice projections of the GALE layers."""
+    model = make_jax_model(CONFIGS["local"], jr.key(0))
 
-    def is_orthogonal(w):
-        w = np.asarray(w)
-        gram = w @ w.T if w.shape[0] <= w.shape[1] else w.T @ w
-        return np.allclose(gram, np.eye(len(gram)), atol=1e-6)
-
-    for block, torch_block in zip(model.blocks, torch_model.blocks):
-        assert is_orthogonal(block.attn.in_project_slice.weight)
-        assert is_orthogonal(torch_block.Attn.in_project_slice.weight.detach())
+    orthogonal = [b.attn.in_project_slice for b in model.blocks]
+    for lin in orthogonal:
+        assert is_orthogonal(np.asarray(lin.weight))
     tokenizer = model.context_builder.geometry_tokenizer
-    assert not is_orthogonal(tokenizer.in_project_slice.weight)
-
-    def spread(weights):
-        """Every entry, in units of its layer's bound 1 / sqrt(fan_in)."""
-        return np.concatenate([np.ravel(w) * np.sqrt(w.shape[1]) for w in weights])
-
-    orthogonal = {id(b.attn.in_project_slice) for b in model.blocks}
-    jax_weights = spread(
-        np.asarray(lin.weight) for lin in _linears(model) if id(lin) not in orthogonal
-    )
-    torch_weights = spread(
-        m.weight.detach().numpy()
-        for name, m in torch_model.named_modules()
-        if isinstance(m, nn.Linear) and not name.endswith("Attn.in_project_slice")
-    )
-    assert len(jax_weights) == len(torch_weights)
-    for w in (jax_weights, torch_weights):
-        assert np.abs(w).max() <= 1 + 1e-6
-        assert abs(w.std() - 1 / np.sqrt(3)) < 0.02
-    # Layer by layer, and the biases too.
-    for lin in _linears(model):
-        if id(lin) not in orthogonal:
-            w = np.asarray(lin.weight) * np.sqrt(lin.in_features)
-            assert np.abs(w).max() <= 1 + 1e-6
-            assert abs(w.std() - 1 / np.sqrt(3)) < 0.15
-    jax_biases = np.concatenate(
+    assert not is_orthogonal(np.asarray(tokenizer.in_project_slice.weight))
+    assert_torch_default_init(
         [
-            np.ravel(lin.bias) * np.sqrt(lin.in_features)
-            for lin in _linears(model)
-            if lin.bias is not None
+            (np.asarray(lin.weight), None if lin.bias is None else np.asarray(lin.bias))
+            for lin in linears(model)
+            if not any(lin is o for o in orthogonal)
         ]
     )
-    torch_biases = np.concatenate(
-        [
-            m.bias.detach().numpy() * np.sqrt(m.in_features)
-            for m in torch_model.modules()
-            if isinstance(m, nn.Linear) and m.bias is not None
-        ]
-    )
-    assert len(jax_biases) == len(torch_biases)
-    for b in (jax_biases, torch_biases):
-        assert np.abs(b).max() <= 1 + 1e-6
-        assert abs(b.std() - 1 / np.sqrt(3)) < 0.02
     # No two layers share their draw, nor do those of two streams.
     for m in (model, make_jax_model(CONFIGS["multi_stream"], jr.key(0))):
-        weights = [np.asarray(lin.weight) for lin in _linears(m)]
+        weights = [np.asarray(lin.weight) for lin in linears(m)]
         assert len(weights) > 20
         for i, w in enumerate(weights):
             assert not any(
@@ -1542,7 +727,7 @@ def test_init_matches_reference_scheme():
     temperatures = [
         leaf
         for path, leaf in jax.tree_util.tree_flatten_with_path(params)[0]
-        if torch_name(path).endswith("temperature")
+        if torch_name(path, RENAMES).endswith("temperature")
     ]
     assert len(temperatures) == 6
     for temperature in temperatures:
@@ -1638,7 +823,7 @@ def test_call_validation():
 # JAX parameter path -> torch parameter name, where they differ: torch's `Mlp`
 # and `concat_project` are Sequentials that also hold the activations, and it
 # wraps the norm and the layer after it in Sequentials (`ln_mlp1`, `ln_mlp_out`).
-RENAMES = [
+RENAMES: Renames = [
     (r"\blayers\.(\d+)\b", lambda m: f"layers.{2 * int(m[1])}"),
     (r"^(blocks\.\d+)\.attn\b", r"\1.Attn"),
     (r"^(blocks\.\d+)\.ln_2\b", r"\1.ln_mlp1.0"),
@@ -1649,48 +834,8 @@ RENAMES = [
 ]
 
 
-def torch_name(path):
-    """`.blocks[0].mlp.layers[1].weight` -> `blocks.0.ln_mlp1.1.layers.2.weight`."""
-    name = ".".join(
-        k.name if isinstance(k, jax.tree_util.GetAttrKey) else str(k.idx) for k in path
-    )
-    for pattern, replacement in RENAMES:
-        name = re.sub(pattern, replacement, name)
-    return name
-
-
-def param_names(jax_model):
-    params = eqx.filter(jax_model, eqx.is_inexact_array)
-    paths = jax.tree_util.tree_flatten_with_path(params)[0]
-    return [torch_name(path) for path, _ in paths]
-
-
-def from_torch(jax_model, torch_module, *, grad=False):
-    """`jax_model` with every parameter (or, with `grad`, its gradient) taken
-    from the torch parameter of the same name."""
-    params, static = eqx.partition(jax_model, eqx.is_inexact_array)
-    torch_params = dict(torch_module.named_parameters())
-
-    def take(path, leaf):
-        p = torch_params[torch_name(path)]
-        assert tuple(p.shape) == leaf.shape
-        return t2j(p.grad if grad else p)
-
-    return eqx.combine(jax.tree_util.tree_map_with_path(take, params), static)
-
-
-def perturb_(torch_module):
-    """Move every parameter off its structured init (unit norms, zero norm
-    biases and mixing weights, equal temperatures), so that a mis-copied one
-    cannot go unnoticed."""
-    with torch.no_grad():
-        for name, p in torch_module.named_parameters():
-            noise = 0.1 * torch.randn_like(p)
-            p.add_(noise.abs() if "temperature" in name else noise)
-
-
-def make_torch_model(config, perturb=True):
-    model = GeoTransolver(**config).double().eval()
+def make_torch_model(config: Config, perturb: bool = True) -> GeoTransolver:
+    model = GeoTransolver(**config, use_te=False).double().eval()
     if perturb:
         perturb_(model)
         with torch.no_grad():
@@ -1701,21 +846,47 @@ def make_torch_model(config, perturb=True):
 
 
 @pytest.fixture(scope="module", params=list(CONFIGS))
-def model_pair(request):
+def model_pair(
+    request: pytest.FixtureRequest,
+) -> tuple[GeoTransolver, eqx_geo.GeoTransolver, dict[str, Any]]:
     """A reference model, an Equinox model carrying its weights, and inputs."""
     config = CONFIGS[request.param]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     return torch_model, jax_model, make_inputs(config)
 
 
 # ---------------------------------------------------------------------------
-# Parity with the PyTorch reference
+# Parity with PhysicsNeMo
 # ---------------------------------------------------------------------------
+@needs_physicsnemo
+def test_reference_has_the_init_of_the_port():
+    """The reference passes the checks of `test_init`."""
+    torch.manual_seed(0)
+    torch_model = make_torch_model(CONFIGS["local"], perturb=False)
+    linears = {
+        name: (t2j(m.weight), None if m.bias is None else t2j(m.bias))
+        for name, m in torch_model.named_modules()
+        if isinstance(m, nn.Linear)
+    }
+    orthogonal = [n for n in linears if n.endswith("Attn.in_project_slice")]
+
+    assert len(orthogonal) == len(torch_model.blocks)
+    for name in orthogonal:
+        assert is_orthogonal(linears.pop(name)[0])
+    assert_torch_default_init(list(linears.values()))
+    for name, p in torch_model.named_parameters():
+        if name.endswith("temperature"):
+            assert (p == 0.5).all()
+        elif name.endswith("state_mixing"):
+            assert p == 0
+
+
+@needs_physicsnemo
 def test_param_map_covers_every_torch_parameter(model_pair):
     torch_model, jax_model, _ = model_pair
-    names = param_names(jax_model)
+    names = param_names(jax_model, RENAMES)
     torch_names = {n for n, _ in torch_model.named_parameters()}
     if jax_model.context_builder.context_dim == 0:
         # Without a context, the reference still carries the cross-attention
@@ -1728,20 +899,18 @@ def test_param_map_covers_every_torch_parameter(model_pair):
     assert set(names) == torch_names
 
 
+@needs_physicsnemo
 def test_parity_forward_and_gradients(model_pair):
     """Outputs, and the gradients with respect to every parameter and input."""
     torch_model, jax_model, inputs = model_pair
-    inputs = jax.tree.map(lambda t: t.clone().requires_grad_(), inputs)
+    inputs_t = jax.tree.map(lambda t: t.requires_grad_(), to_torch(inputs))
 
     torch_model.zero_grad()
-    expected = torch_model(**inputs)
-    gen = torch.Generator().manual_seed(2)
-    weights = jax.tree.map(
-        lambda o: torch.randn(o.shape, generator=gen, dtype=torch.float64), expected
-    )
+    expected = torch_model(**inputs_t)
+    rng = np.random.default_rng(2)
+    weights = jax.tree.map(lambda o: rng.standard_normal(o.shape), expected)
     sum(
-        (o * w).sum()
-        for o, w in zip(_normalize_tensor(expected), _normalize_tensor(weights))
+        (o * w).sum() for o, w in zip(as_tuple(expected), as_tuple(to_torch(weights)))
     ).backward()
 
     def loss(model_and_inputs):
@@ -1757,7 +926,7 @@ def test_parity_forward_and_gradients(model_pair):
     for g, e in zip(jax.tree.leaves(got), jax.tree.leaves(expected)):
         assert_close(g, e)
 
-    expected_grads = from_torch(jax_model, torch_model, grad=True)
+    expected_grads = from_torch(jax_model, torch_model, RENAMES, grad=True)
     got_leaves = jax.tree.leaves(eqx.filter(grads, eqx.is_inexact_array))
     expected_leaves = jax.tree.leaves(eqx.filter(expected_grads, eqx.is_inexact_array))
     assert len(got_leaves) == len(expected_leaves)
@@ -1767,7 +936,7 @@ def test_parity_forward_and_gradients(model_pair):
     temperature_grad = np.asarray(grads.blocks[0].attn.temperature)
     assert not temperature_grad[0, 0, :2].any() and temperature_grad[0, 0, 2:].all()
 
-    expected_input_grads = jax.tree.map(lambda t: t.grad, inputs)
+    expected_input_grads = jax.tree.map(lambda t: t.grad, inputs_t)
     assert jax.tree.structure(input_grads) == jax.tree.structure(expected_input_grads)
     for g, e in zip(
         jax.tree.leaves(input_grads), jax.tree.leaves(expected_input_grads)
@@ -1776,6 +945,7 @@ def test_parity_forward_and_gradients(model_pair):
         assert np.asarray(g).any()
 
 
+@needs_physicsnemo
 def test_parity_at_initialization():
     """Unperturbed, every temperature sits on the lower bound of its clamp, where
     this port passes the gradient, as PyTorch did up to 2.13 and no longer does.
@@ -1793,20 +963,22 @@ def test_parity_at_initialization():
             if is_temperature(name):
                 assert (p == 0.5).all()
                 p.copy_(torch.nextafter(p, torch.ones_like(p)))
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     jax_model = jax.tree_util.tree_map_with_path(
         lambda path, leaf: (
-            jnp.full_like(leaf, 0.5) if is_temperature(torch_name(path)) else leaf
+            jnp.full_like(leaf, 0.5)
+            if is_temperature(torch_name(path, RENAMES))
+            else leaf
         ),
         jax_model,
     )
     inputs = make_inputs(config)
 
-    torch_model(**inputs).square().sum().backward()
+    torch_model(**to_torch(inputs)).square().sum().backward()
     grads = eqx.filter_grad(lambda m: jnp.sum(call(m, to_jax(inputs)) ** 2))(jax_model)
 
-    expected = from_torch(jax_model, torch_model, grad=True)
-    names = param_names(jax_model)
+    expected = from_torch(jax_model, torch_model, RENAMES, grad=True)
+    names = param_names(jax_model, RENAMES)
     got_leaves = jax.tree.leaves(eqx.filter(grads, eqx.is_inexact_array))
     expected_leaves = jax.tree.leaves(eqx.filter(expected, eqx.is_inexact_array))
     assert sum(map(is_temperature, names)) == 6
@@ -1816,13 +988,14 @@ def test_parity_at_initialization():
             assert np.asarray(g).all()
 
 
+@needs_physicsnemo
 def test_parity_in_float32():
     """Single precision, which the float64 mode of this file otherwise hides: the
     model must neither leave it nor lose the agreement."""
     config = CONFIGS["local"]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     inputs = make_inputs(config)
 
     def to_float32(tree):
@@ -1831,7 +1004,9 @@ def test_parity_in_float32():
         )
 
     with torch.no_grad():
-        expected = torch_model.float()(**jax.tree.map(lambda t: t.float(), inputs))
+        expected = torch_model.float()(
+            **jax.tree.map(lambda t: t.float(), to_torch(inputs))
+        )
     got, grads = eqx.filter_value_and_grad(lambda m, i: jnp.sum(call(m, i) ** 2))(
         to_float32(jax_model), to_float32(to_jax(inputs))
     )
@@ -1843,6 +1018,7 @@ def test_parity_in_float32():
     assert_close(out, expected, tol=1e-4)
 
 
+@needs_physicsnemo
 def test_parity_without_the_context(model_pair):
     """A model built for a context, called without any, only self-attends."""
     torch_model, jax_model, inputs = model_pair
@@ -1851,19 +1027,21 @@ def test_parity_without_the_context(model_pair):
     inputs = {"local_embedding": inputs["local_embedding"]}
 
     with torch.no_grad():
-        expected = torch_model(**inputs)
+        expected = torch_model(**to_torch(inputs))
 
     assert_close(call(jax_model, to_jax(inputs)), expected)
 
 
 @pytest.fixture(scope="module", params=["context", "concat_project"])
-def attention_pair(request):
+def attention_pair(
+    request: pytest.FixtureRequest,
+) -> tuple[nn.Module, eqx_geo.GALE, torch.Tensor, torch.Tensor]:
     """The block-0 attention of each model (with the clamped temperatures), an
     input and a context."""
     config = CONFIGS[request.param]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     torch.manual_seed(2)
     head_dim = config["n_hidden"] // config["n_head"]
     x = torch.randn(BATCH, NUM_POINTS[0], config["n_hidden"], dtype=torch.float64)
@@ -1871,7 +1049,11 @@ def attention_pair(request):
     return torch_model.blocks[0].Attn, jax_model.blocks[0].attn, x, context
 
 
-def torch_attention_stages(attn, x, context):
+def torch_attention_stages(
+    attn: nn.Module,
+    x: Float[torch.Tensor, "B N C"],
+    context: Float[torch.Tensor, "B H S_c context_dim"],
+) -> tuple[torch.Tensor, ...]:
     """The reference `_gale_forward_impl` for one input, returning every stage."""
     x_mid, fx_mid = attn.project_input_onto_slices(x)
     weights, tokens = attn._compute_slices_from_projections(
@@ -1890,6 +1072,7 @@ def torch_attention_stages(attn, x, context):
     return weights, tokens, self_tokens, cross_tokens, mixed, out
 
 
+@needs_physicsnemo
 def test_parity_attention_stages(attention_pair):
     """Pin each stage separately, so that a regression localizes itself."""
     torch_attn, jax_attn, x, context = attention_pair
@@ -1919,23 +1102,25 @@ def test_parity_attention_stages(attention_pair):
     assert_close(jax_attn(x, key=key, inference=True), self_only_t)
 
 
+@needs_physicsnemo
 def test_parity_context():
     """The context, part by part: per stream and scale, the geometry, the global
     embedding."""
     config = CONFIGS["multi_stream"]
     torch.manual_seed(0)
     torch_model = make_torch_model(config)
-    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model)
+    jax_model = from_torch(make_jax_model(config, jr.key(0)), torch_model, RENAMES)
     inputs = make_inputs(config)
     head_dim = config["n_hidden"] // config["n_head"]
     num_parts = len(config["radii"]) * len(config["functional_dim"]) + 2
 
     with torch.no_grad():
-        context_t, local_t = torch_model.context_builder.build_context(
-            inputs["local_embedding"],
-            inputs["local_positions"],
-            inputs["geometry"],
-            inputs["global_embedding"],
+        t = to_torch(inputs)
+        context_t, local_t, _ = torch_model.context_builder.build_context(
+            t["local_embedding"],
+            t["local_positions"],
+            t["geometry"],
+            t["global_embedding"],
         )
     j = to_jax(inputs)
     context, local = jax_model.context_builder(
@@ -1952,33 +1137,3 @@ def test_parity_context():
     assert len(local) == len(local_t) == 2
     for got, expected in zip(local, local_t):
         assert_close(got, expected)
-
-
-def test_reference_copy_matches_physicsnemo(monkeypatch):
-    """The cut-down reference above against the real thing, where installed:
-    same parameter names and shapes, same outputs."""
-    physicsnemo = pytest.importorskip("physicsnemo.models.geotransolver")
-    ball_query = pytest.importorskip("physicsnemo.nn.module.ball_query")
-    # Warp, where installed, would pick other neighbors than the torch backend.
-    monkeypatch.setattr(
-        ball_query,
-        "radius_search",
-        functools.partial(ball_query.radius_search, implementation="torch"),
-    )
-
-    for name, config in CONFIGS.items():
-        torch.manual_seed(0)
-        original = physicsnemo.GeoTransolver(**config, use_te=False).double().eval()
-        perturb_(original)
-        copy = GeoTransolver(**config).double().eval()
-        copy.load_state_dict(original.state_dict(), strict=True)
-        inputs = make_inputs(config)
-
-        with torch.no_grad():
-            expected = original(**inputs)
-            got = copy(**inputs)
-
-        for g, e in zip(
-            _normalize_tensor(got), _normalize_tensor(expected), strict=True
-        ):
-            assert torch.allclose(g, e, rtol=0, atol=1e-12), name
